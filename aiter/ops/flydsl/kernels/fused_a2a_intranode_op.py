@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -45,10 +44,8 @@ def _build_p2p_table(tensor, rank, world_size, device):
 class FusedA2AIntraNodeOp:
     """Own symmetric receive and handshake buffers for one tensor shape.
 
-    Set split=True or FUSED_A2A_SPLIT=1 for three ordered per-tensor launches.
-    Set quant=True or FUSED_A2A_QUANT=1 for Q/K/V quantized payloads.
-    FUSED_A2A_CODEC selects e4m3 (default), int8, mxfp4, mxfp6, or mxfp8.
-    FUSED_A2A_CODEC_Q/K/V override the shared codec for individual roles.
+    Set split=True for three ordered per-tensor launches.
+    Set quant to one codec for uniform Q/K/V quantization or a (Q/K, V) codec pair.
     hadamard=True applies normalized Walsh-Hadamard to Q/K before quantization
     (after norm/RoPE when fused). V is unchanged; the default is enabled for V4
     output and disabled otherwise. Ignored without quantization. Consumers use
@@ -57,12 +54,10 @@ class FusedA2AIntraNodeOp:
     Raw mxfp6 payloads contain contiguous E2M3 six-bit codes, least-significant
     bits first (four values per three bytes), with no padding.
     Quantized calls return locally dequantized bf16 Q/K/V by default.
-    Set return_mode="fp8" or FUSED_A2A_QUANT_RETURN=fp8 for raw codec bytes in
-    (outputs, (q_scales, k_scales, v_scales)); explicit return_mode overrides the env.
-    The legacy "fp8" return-mode name also selects raw bytes for int8.
+    Set return_packed=True for raw codec bytes in
+    (outputs, (q_scales, k_scales, v_scales)); otherwise results are dequantized to bf16.
     Scales follow the receive layout with one E8M0 byte per 32 adjacent values.
-    FUSED_A2A_V4_OUTPUT=1 selects MHA V4 Q/K bytes (not V); per-role
-    FUSED_A2A_V4_OUTPUT_Q/K/V overrides are available. Requires raw return.
+    Packed returns select MHA V4 bytes for all Q/K/V roles.
     V4 V requires split=True and S divisible by 32. MXFP4 V uses token-axis
     scales in gather order and permuted 128-token tiles with 64B slack.
     E4M3 V uses BSHD bytes and one float32 descale per destination tensor;
@@ -87,64 +82,43 @@ class FusedA2AIntraNodeOp:
         warp_num_per_block=_DEFAULT_WARP_NUM_PER_BLOCK,
         fuse_norm_rope=True,
         split=False,
-        quant=False,
-        return_mode=None,
+        quant: str | tuple[str, str] | None = None,
+        return_packed=False,
         softmax_scale=None,
         hadamard=None,
     ):
-        self.quant = quant or os.environ.get("FUSED_A2A_QUANT", "0") == "1"
-        self.codec = os.environ.get("FUSED_A2A_CODEC", "e4m3")
-        self.codecs = tuple(
-            os.environ.get(f"FUSED_A2A_CODEC_{role}", self.codec) for role in "QKV"
-        )
-        for codec in (self.codec, *self.codecs):
-            if codec not in ("e4m3", "int8", "mxfp4", "mxfp6", "mxfp8"):
-                raise ValueError(
-                    f"expected codec 'e4m3', 'int8', 'mxfp4', 'mxfp6', or 'mxfp8', got {codec}"
-                )
-        self.return_mode = (
-            os.environ.get("FUSED_A2A_QUANT_RETURN", "bf16")
-            if return_mode is None
-            else return_mode
-        )
-        if self.return_mode not in ("bf16", "fp8"):
-            raise ValueError(
-                f"expected return_mode 'bf16' or 'fp8', got {self.return_mode}"
-            )
-        v4_default = os.environ.get("FUSED_A2A_V4_OUTPUT", "0") == "1"
-        self.v4_output = tuple(
-            (
-                role.lower()
-                if os.environ.get(
-                    f"FUSED_A2A_V4_OUTPUT_{role}", str(int(v4_default and role != "V"))
-                )
-                == "1"
-                else ""
-            )
-            for role in "QKV"
-        )
+        self.quant = quant is not None
+        if self.quant:
+            if isinstance(quant, str):
+                self.codecs = (quant, quant, quant)
+            elif isinstance(quant, tuple):
+                if len(quant) != 2:
+                    raise ValueError(
+                        "quant codec pair must contain exactly two entries"
+                    )
+                self.codecs = (quant[0], quant[0], quant[1])
+            else:
+                raise ValueError("quant must be a codec string or a two-codec tuple")
+            for codec in self.codecs:
+                if codec not in ("e4m3", "int8", "mxfp4", "mxfp6", "mxfp8"):
+                    raise ValueError(
+                        f"expected codec 'e4m3', 'int8', 'mxfp4', 'mxfp6', or 'mxfp8', got {codec}"
+                    )
+        else:
+            self.codecs = ("e4m3",) * 3
+        self.return_packed = return_packed
+        self.v4_output = ("q", "k", "v") if self.return_packed else ("", "", "")
         # Single Hadamard gate for Q/K (V is never transformed). Default preserves the old
         # env behavior: on in V4 mode, off otherwise. The amax and quantize passes read this
         # same value, so the untransformed-amax/transformed-quant landmine is unrepresentable.
         if hadamard is None:
             hadamard = any(self.v4_output)
         self.hadamard = self.quant and hadamard
-        if any(self.v4_output):
-            if not self.quant or self.return_mode != "fp8":
-                raise ValueError("V4 output requires quant=True and return_mode='fp8'")
-            if any(
-                mode
-                and codec != "mxfp4"
-                and not (
-                    mode in ("q", "k") and codec in ("mxfp6", "mxfp8", "int8", "e4m3")
-                )
-                and not (mode == "v" and codec == "e4m3")
-                for mode, codec in zip(self.v4_output, self.codecs)
-            ):
-                raise ValueError(
-                    "V4 output supports MXFP4 Q/K/V, MXFP6/MXFP8/INT8/FP8 Q/K and FP8 V"
-                )
-        self.split = split or os.environ.get("FUSED_A2A_SPLIT", "0") == "1"
+        if self.return_packed and not self.quant:
+            raise ValueError(
+                "return_packed=True requires quant to be set (a codec or codec pair); nothing to pack from a bf16 passthrough"
+            )
+        self.split = split
         if self.v4_output[2] and not self.split:
             raise ValueError("V4 V output requires split=True")
         if self.v4_output[0] and (
@@ -271,7 +245,7 @@ class FusedA2AIntraNodeOp:
         self.bf16_outputs_sets = ()
         self._dequant_launch = None
         self._dequant_compiled = None
-        if self.quant and self.return_mode == "bf16":
+        if self.quant and not self.return_packed:
             # Local consumers retain the same two-parity lifetime as received payloads.
             self.bf16_outputs_sets = tuple(
                 tuple(
@@ -281,7 +255,7 @@ class FusedA2AIntraNodeOp:
                 for _ in range(2)
             )
             self._dequant_launch = make_fused_a2a_dequant_jit(
-                numel=numel, return_mode=self.return_mode, codec=self.codecs
+                numel=numel, return_packed=self.return_packed, codec=self.codecs
             )
         self.xdb_mem = mori_shmem_create_tensor((world_size,), torch.int64)
         # Consumer-drain readiness is separate from producer-complete flags.
@@ -355,7 +329,7 @@ class FusedA2AIntraNodeOp:
                 v4_output=self.v4_output[i] if self.split else self.v4_output,
                 q_multiplier=q_multiplier,
                 element_size=element_size,
-                return_mode=self.return_mode,
+                return_packed=self.return_packed,
             )
             for i, role in enumerate(roles)
         )
@@ -371,13 +345,13 @@ class FusedA2AIntraNodeOp:
                     warp_num_per_block=4,
                     fuse_norm_rope=role,
                     split=True,
-                    quant=True,
+                    quant=self.quant,
                     codec=self.codecs[i],
                     hadamard=self.hadamard and (not self.split or i < 2),
                     v4_output=self.v4_output[i],
                     v4_amax=True,
                     element_size=element_size,
-                    return_mode=self.return_mode,
+                    return_packed=self.return_packed,
                 )
                 if self.v4_per_tensor[i]
                 else None
@@ -393,7 +367,7 @@ class FusedA2AIntraNodeOp:
         Producers and prior consumers must be ordered before their side-stream
         reads/writes. The caller retains inputs until V completes on that stream.
         """
-        if not self.split or not self.quant or self.return_mode not in ("fp8", "bf16"):
+        if not self.split or not self.quant:
             raise ValueError("per-role submission requires quantized split transport")
         if role not in (0, 1, 2) or role != getattr(self, "_next_role", 0):
             raise ValueError("submit Q, K, V in order without interleaving trios")
@@ -460,7 +434,7 @@ class FusedA2AIntraNodeOp:
         self._submit_split_launch(role, args)
         self._next_role = (role + 1) % 3
         if role == 2:
-            if self.return_mode == "bf16":
+            if not self.return_packed:
                 bf16_outputs = self.bf16_outputs_sets[parity]
                 args = (
                     *(output.data_ptr() for output in self.outputs_sets[parity]),
@@ -618,7 +592,7 @@ class FusedA2AIntraNodeOp:
                 self._dequant_compiled(*args)
             outputs = bf16_outputs
         self._epoch += 1
-        if self.quant and self.return_mode == "fp8":
+        if self.quant and self.return_packed:
             return outputs, self.scales_sets[parity]
         return outputs
 

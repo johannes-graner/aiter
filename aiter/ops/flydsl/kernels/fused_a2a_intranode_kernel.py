@@ -1442,7 +1442,7 @@ def make_fused_a2a_jit(
     q_multiplier=1.0,
     v4_amax=False,
     element_size=2,
-    return_mode="bf16",
+    return_packed=False,
 ):
     kernel = make_fused_a2a_kernel(
         rank=rank,
@@ -1479,7 +1479,7 @@ def make_fused_a2a_jit(
         q_multiplier,
         v4_amax,
         element_size,
-        return_mode,
+        return_packed,
         _JIT_SCHEMA_VERSION,
     )
 
@@ -1564,11 +1564,11 @@ def make_fused_a2a_jit(
     return launch_single if split else launch
 
 
-def make_fused_a2a_dequant_jit(*, numel, return_mode="bf16", codec="e4m3"):
+def make_fused_a2a_dequant_jit(*, numel, return_packed=False, codec="e4m3"):
     block_threads = 256
     vec = 8
     codecs = (codec,) * 3 if isinstance(codec, str) else codec
-    key = (numel, return_mode, codecs, _JIT_SCHEMA_VERSION)
+    key = (numel, return_packed, codecs, _JIT_SCHEMA_VERSION)
 
     @flyc.jit
     def dequant_one(
