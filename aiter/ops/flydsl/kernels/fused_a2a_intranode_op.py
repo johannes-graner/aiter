@@ -29,6 +29,10 @@ _DEFAULT_WARP_NUM_PER_BLOCK = 8
 _MAX_INTRANODE_NPES = 8
 
 
+def _role_format(return_packed, role):
+    return "qkv"[role] if return_packed else ""
+
+
 @functools.cache
 def _device_cu_count(device_index):
     return torch.cuda.get_device_properties(device_index).multi_processor_count
@@ -105,18 +109,17 @@ class FusedA2AIntraNodeOp:
         else:
             self.codecs = ("e4m3",) * 3
         self.return_packed = return_packed
-        self.v4_output = ("q", "k", "v") if self.return_packed else ("", "", "")
         # Single Hadamard gate for Q/K (V is never transformed). Default preserves the old
         # env behavior: on in V4 mode, off otherwise. The amax and quantize passes read this
         # same value, so the untransformed-amax/transformed-quant landmine is unrepresentable.
         if hadamard is None:
-            hadamard = any(self.v4_output)
+            hadamard = self.return_packed
         self.hadamard = self.quant and hadamard
         if self.return_packed and not self.quant:
             raise ValueError(
                 "return_packed=True requires quant to be set (a codec or codec pair); nothing to pack from a bf16 passthrough"
             )
-        if self.v4_output[0] and (
+        if self.return_packed and (
             softmax_scale is None
             or not math.isfinite(softmax_scale)
             or softmax_scale <= 0
@@ -124,7 +127,7 @@ class FusedA2AIntraNodeOp:
             raise ValueError("V4 Q requires an explicit positive finite softmax_scale")
         q_multiplier = (
             softmax_scale * math.log2(math.e)
-            if self.v4_output[0] and self.codecs[0] not in ("int8", "e4m3")
+            if self.return_packed and self.codecs[0] not in ("int8", "e4m3")
             else 1.0
         )
         if dtype != torch.bfloat16 and not (self.quant and dtype == torch.uint8):
@@ -137,7 +140,7 @@ class FusedA2AIntraNodeOp:
             raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
         if len(shape) != 4 or shape[0] != 1 or shape[-1] != 128:
             raise ValueError(f"expected input shape [1, S, H, 128], got {tuple(shape)}")
-        if self.v4_output[2] and shape[1] % 32 != 0:
+        if self.return_packed and shape[1] % 32 != 0:
             raise ValueError("V4 V output requires seq_local divisible by 32")
         if shape[2] % world_size != 0:
             raise ValueError(
@@ -174,16 +177,23 @@ class FusedA2AIntraNodeOp:
             (
                 (shape[2] // world_size)
                 * ((shape[1] * world_size + 127) // 128)
-                * (17408 if mode == "k" and codec == "mxfp6" else 8192)
+                * (
+                    17408
+                    if _role_format(self.return_packed, role) == "k"
+                    and codec == "mxfp6"
+                    else 8192
+                )
                 + (
                     256
-                    if mode == "k" and codec == "mxfp6"
-                    else 64 if mode == "v" else 0
+                    if _role_format(self.return_packed, role) == "k"
+                    and codec == "mxfp6"
+                    else 64 if _role_format(self.return_packed, role) == "v" else 0
                 )
-                if mode in ("k", "v") and codec in ("mxfp4", "mxfp6")
+                if _role_format(self.return_packed, role) in ("k", "v")
+                and codec in ("mxfp4", "mxfp6")
                 else (_transport_bytes(numel, codec) if self.quant else numel)
             )
-            for mode, codec in zip(self.v4_output, self.codecs)
+            for role, codec in enumerate(self.codecs)
         )
         self.outputs_sets = tuple(
             tuple(
@@ -193,9 +203,12 @@ class FusedA2AIntraNodeOp:
             for _ in range(2)
         )
         self.v4_per_tensor = tuple(
-            (mode == "v" and codec == "e4m3")
-            or (mode in ("q", "k") and codec in ("int8", "e4m3"))
-            for mode, codec in zip(self.v4_output, self.codecs)
+            (_role_format(self.return_packed, role) == "v" and codec == "e4m3")
+            or (
+                _role_format(self.return_packed, role) in ("q", "k")
+                and codec in ("int8", "e4m3")
+            )
+            for role, codec in enumerate(self.codecs)
         )
         if any(self.v4_per_tensor) and block_num * 4 % world_size:
             raise ValueError(
@@ -221,9 +234,10 @@ class FusedA2AIntraNodeOp:
                     ),
                     torch.float32 if per_tensor else torch.uint8,
                 )
-                for mode, codec, per_tensor in zip(
-                    self.v4_output, self.codecs, self.v4_per_tensor
+                for role, (codec, per_tensor) in enumerate(
+                    zip(self.codecs, self.v4_per_tensor)
                 )
+                for mode in (_role_format(self.return_packed, role),)
             )
             for _ in range(2)
         )
@@ -259,8 +273,8 @@ class FusedA2AIntraNodeOp:
             ready_mem.zero_()
         self.reuse_flags = torch.ones(2, dtype=torch.int64, device=self.output.device)
         for scales in self.scales_sets:
-            for scale, mode, codec in zip(scales, self.v4_output, self.codecs):
-                if mode == "k" and codec == "mxfp6":
+            for role, (scale, codec) in enumerate(zip(scales, self.codecs)):
+                if _role_format(self.return_packed, role) == "k" and codec == "mxfp6":
                     scale.zero_()
         for outputs in self.outputs_sets:
             for output in outputs:
@@ -307,13 +321,14 @@ class FusedA2AIntraNodeOp:
                 block_num=block_num,
                 warp_num_per_block=(
                     4
-                    if self.v4_output[i] == "v" or self.v4_per_tensor[i]
+                    if _role_format(self.return_packed, i) == "v"
+                    or self.v4_per_tensor[i]
                     else warp_num_per_block
                 ),
                 quant=self.quant,
                 codec=self.codecs[i],
                 hadamard=self.hadamard and i < 2,
-                v4_output=self.v4_output[i],
+                v4_output=_role_format(self.return_packed, i),
                 q_multiplier=q_multiplier,
                 element_size=element_size,
                 return_packed=self.return_packed,
@@ -333,7 +348,7 @@ class FusedA2AIntraNodeOp:
                     quant=self.quant,
                     codec=self.codecs[i],
                     hadamard=self.hadamard and i < 2,
-                    v4_output=self.v4_output[i],
+                    v4_output=_role_format(self.return_packed, i),
                     v4_amax=True,
                     element_size=element_size,
                     return_packed=self.return_packed,
