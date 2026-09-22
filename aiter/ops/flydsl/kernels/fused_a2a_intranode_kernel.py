@@ -335,7 +335,6 @@ def make_fused_a2a_kernel(
     quant=False,
     codec="e4m3",
     hadamard=False,
-    v4_hadamard=True,
     v4_output="",
     q_multiplier=1.0,
     v4_amax=False,
@@ -550,7 +549,7 @@ def make_fused_a2a_kernel(
                                 value.to(fx.BFloat16).to(fx.Float32)
                                 for value in rotated
                             ]
-                        if const_expr(hadamard or (mode and v4_hadamard)):
+                        if const_expr(hadamard):
                             rotated = _hadamard_head(rotated, lane, head_dim)
                         if const_expr(mode and codec == "mxfp8"):
                             rotated = rotated.to(fx.BFloat16).to(fx.Float32)
@@ -777,7 +776,7 @@ def make_fused_a2a_kernel(
                     )
                     if const_expr(quant):
                         decoded = fx.Vector(raw).bitcast(fx.BFloat16).to(fx.Float32)
-                        if const_expr(rotate or (mode and v4_hadamard)):
+                        if const_expr(rotate):
                             decoded = _hadamard_head(decoded, lane, head_dim)
                         if const_expr(mode and codec == "mxfp8"):
                             decoded = decoded.to(fx.BFloat16).to(fx.Float32)
@@ -995,9 +994,7 @@ def make_fused_a2a_kernel(
                             .to(fx.BFloat16)
                             .to(fx.Float32)
                         )
-                    if const_expr(
-                        codecs[0] == "e4m3" and (hadamard or v4_hadamard)
-                    ):
+                    if const_expr(codecs[0] == "e4m3" and hadamard):
                         # quantize_fp8_rotated materializes BF16 after normalized WHT;
                         # neither per-tensor recipe folds the MX Q multiplier.
                         values = (
@@ -1441,7 +1438,6 @@ def make_fused_a2a_jit(
     quant=False,
     codec="e4m3",
     hadamard=False,
-    v4_hadamard=True,
     v4_output="",
     q_multiplier=1.0,
     v4_amax=False,
@@ -1461,7 +1457,6 @@ def make_fused_a2a_jit(
         quant=quant,
         codec=codec,
         hadamard=hadamard,
-        v4_hadamard=v4_hadamard,
         v4_output=v4_output,
         q_multiplier=q_multiplier,
         v4_amax=v4_amax,
@@ -1480,7 +1475,6 @@ def make_fused_a2a_jit(
         quant,
         codec,
         hadamard,
-        v4_hadamard,
         v4_output,
         q_multiplier,
         v4_amax,

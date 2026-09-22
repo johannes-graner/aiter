@@ -490,7 +490,6 @@ def _check_hadamard_transport(rank, world_size, device, a2a_references):
         for split in (True, False):
             ops = []
             for enabled in (False, True):
-                os.environ["FUSED_A2A_HADAMARD"] = str(int(enabled))
                 ops.append(
                     FusedA2AIntraNodeOp(
                         rank=rank,
@@ -500,6 +499,7 @@ def _check_hadamard_transport(rank, world_size, device, a2a_references):
                         split=split,
                         quant=True,
                         return_mode="fp8" if split else "bf16",
+                        hadamard=enabled,
                     )
                 )
             for epoch, source in enumerate((inputs, outliers, inputs)):
@@ -571,7 +571,6 @@ def _check_hadamard_transport(rank, world_size, device, a2a_references):
                         flush=True,
                     )
                 dist.barrier()
-    os.environ.pop("FUSED_A2A_HADAMARD", None)
     for role in "QKV":
         os.environ.pop(f"FUSED_A2A_CODEC_{role}", None)
 
@@ -643,7 +642,6 @@ def _check_v4_output(rank, world_size, device, q_codec="mxfp4", k_codec="mxfp4")
     heads, head_dim = 8, 128
     local_heads = heads // world_size
     os.environ["FUSED_A2A_V4_OUTPUT"] = "1"
-    os.environ["FUSED_A2A_HADAMARD"] = "0"
     for role in "QKV":
         os.environ[f"FUSED_A2A_CODEC_{role}"] = (
             q_codec if role == "Q" else k_codec if role == "K" else "e4m3"
@@ -754,6 +752,7 @@ def _check_v4_output(rank, world_size, device, q_codec="mxfp4", k_codec="mxfp4")
             return_mode="fp8",
             softmax_scale=softmax_scale,
             block_num=2 if seq_len == 160 else 128,
+            hadamard=True,
         )
         counts = [0, 0]
         for epoch in range(3):
@@ -844,7 +843,6 @@ def _check_v4_output(rank, world_size, device, q_codec="mxfp4", k_codec="mxfp4")
     for name in (
         "FUSED_A2A_V4_OUTPUT",
         "FUSED_A2A_V4_OUTPUT_V",
-        "FUSED_A2A_HADAMARD",
         *(f"FUSED_A2A_CODEC_{r}" for r in "QKV"),
     ):
         os.environ.pop(name, None)
@@ -1049,7 +1047,7 @@ def _check_v4_attention(
     seq_full = seq_len * world_size
     tiles = (seq_full + 127) // 128
     softmax_scale = head_dim**-0.5
-    settings = {"FUSED_A2A_HADAMARD": "0"}
+    settings = {}
     for role in "QKV":
         settings[f"FUSED_A2A_CODEC_{role}"] = (
             ("e4m3" if qk_codec in ("mxfp8", "int8", "fp8") else "mxfp4")
@@ -1115,6 +1113,7 @@ def _check_v4_attention(
             return_mode="fp8",
             softmax_scale=softmax_scale,
             block_num=2 if seq_len == 160 else 128,
+            hadamard=True,
         )
         payloads, scales = op(*inputs, norm, norm, cos, sin)
         if qk_codec in ("mxfp8", "int8", "fp8"):

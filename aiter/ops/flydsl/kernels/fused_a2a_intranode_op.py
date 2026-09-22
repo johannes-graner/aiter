@@ -49,11 +49,10 @@ class FusedA2AIntraNodeOp:
     Set quant=True or FUSED_A2A_QUANT=1 for Q/K/V quantized payloads.
     FUSED_A2A_CODEC selects e4m3 (default), int8, mxfp4, mxfp6, or mxfp8.
     FUSED_A2A_CODEC_Q/K/V override the shared codec for individual roles.
-    FUSED_A2A_HADAMARD=1 applies normalized Walsh-Hadamard to Q/K before
-    quantization (after norm/RoPE when fused). V is unchanged. Default is off;
-    ignored without quantization. Consumers use rotated Q/K without an inverse.
-    V4 packed Q/K preserve their historical implicit Hadamard by default; set
-    FUSED_A2A_V4_HADAMARD=0 to disable that transform for performance studies.
+    hadamard=True applies normalized Walsh-Hadamard to Q/K before quantization
+    (after norm/RoPE when fused). V is unchanged; the default is enabled for V4
+    output and disabled otherwise. Ignored without quantization. Consumers use
+    rotated Q/K without an inverse.
     Raw mxfp4 payloads contain two E2M1 values per byte, low nibble first.
     Raw mxfp6 payloads contain contiguous E2M3 six-bit codes, least-significant
     bits first (four values per three bytes), with no padding.
@@ -91,13 +90,9 @@ class FusedA2AIntraNodeOp:
         quant=False,
         return_mode=None,
         softmax_scale=None,
+        hadamard=None,
     ):
         self.quant = quant or os.environ.get("FUSED_A2A_QUANT", "0") == "1"
-        self.hadamard = self.quant and os.environ.get("FUSED_A2A_HADAMARD", "0") == "1"
-        self.v4_hadamard = (
-            self.quant
-            and os.environ.get("FUSED_A2A_V4_HADAMARD", "1") == "1"
-        )
         self.codec = os.environ.get("FUSED_A2A_CODEC", "e4m3")
         self.codecs = tuple(
             os.environ.get(f"FUSED_A2A_CODEC_{role}", self.codec) for role in "QKV"
@@ -128,6 +123,12 @@ class FusedA2AIntraNodeOp:
             )
             for role in "QKV"
         )
+        # Single Hadamard gate for Q/K (V is never transformed). Default preserves the old
+        # env behavior: on in V4 mode, off otherwise. The amax and quantize passes read this
+        # same value, so the untransformed-amax/transformed-quant landmine is unrepresentable.
+        if hadamard is None:
+            hadamard = any(self.v4_output)
+        self.hadamard = self.quant and hadamard
         if any(self.v4_output):
             if not self.quant or self.return_mode != "fp8":
                 raise ValueError("V4 output requires quant=True and return_mode='fp8'")
@@ -351,7 +352,6 @@ class FusedA2AIntraNodeOp:
                 quant=self.quant,
                 codec=self.codecs[i] if self.split else self.codecs,
                 hadamard=self.hadamard and (not self.split or i < 2),
-                v4_hadamard=self.v4_hadamard,
                 v4_output=self.v4_output[i] if self.split else self.v4_output,
                 q_multiplier=q_multiplier,
                 element_size=element_size,
@@ -373,7 +373,7 @@ class FusedA2AIntraNodeOp:
                     split=True,
                     quant=True,
                     codec=self.codecs[i],
-                    v4_hadamard=self.v4_hadamard,
+                    hadamard=self.hadamard and (not self.split or i < 2),
                     v4_output=self.v4_output[i],
                     v4_amax=True,
                     element_size=element_size,
