@@ -329,7 +329,6 @@ def make_fused_a2a_kernel(
     head_dim,
     block_num,
     warp_num_per_block,
-    split=False,
     quant=False,
     codec="e4m3",
     hadamard=False,
@@ -344,8 +343,8 @@ def make_fused_a2a_kernel(
             f"head row must be {_TRANSPORT_CHUNK_BYTES}-byte aligned, got {row_nbytes}"
         )
 
-    codecs = (codec,) * 3 if isinstance(codec, str) else codec
-    formats = (v4_output,) * 3 if isinstance(v4_output, str) else v4_output
+    codecs = (codec,) * 3
+    formats = (v4_output,) * 3
     heads_local = heads // npes
     seq_full = seq_len * npes
     k_tiles = (seq_full + 127) // 128
@@ -385,8 +384,6 @@ def make_fused_a2a_kernel(
             {
                 "__annotations__": {
                     "p2p_bases_q": fx.Array[fx.Int64, npes, 16],
-                    "p2p_bases_k": fx.Array[fx.Int64, npes, 16],
-                    "p2p_bases_v": fx.Array[fx.Int64, npes, 16],
                     **(
                         {"v_amax": fx.Array[fx.Float32, 512, 16]}
                         if formats[0] == "v"
@@ -422,33 +419,18 @@ def make_fused_a2a_kernel(
         grid_thread_id = bid * (warp_num_per_block * 64) + tid
 
         rsrc_p2p_output_q = create_buffer_resource_from_addr(addr_p2p_output_q)
-        rsrc_p2p_output_k = create_buffer_resource_from_addr(addr_p2p_output_k)
-        rsrc_p2p_output_v = create_buffer_resource_from_addr(addr_p2p_output_v)
         rsrc_p2p_xdb = create_buffer_resource_from_addr(addr_p2p_xdb_mem)
         rsrc_xdb_flag = create_buffer_resource_from_addr(addr_xdb_flag)
         rsrc_grid_barrier = create_buffer_resource_from_addr(addr_grid_barrier)
 
         shared = fx.SharedAllocator().allocate(shared_storage).peek()
         p2p_bases_q = shared.p2p_bases_q.view(fx.make_layout(npes, 1))
-        p2p_bases_k = shared.p2p_bases_k.view(fx.make_layout(npes, 1))
-        p2p_bases_v = shared.p2p_bases_v.view(fx.make_layout(npes, 1))
         if lane < npes:
             peer_base_q = buffer_load(rsrc_p2p_output_q, lane, vec_width=1, dtype=T.i64)
             fx.memref_store(peer_base_q, p2p_bases_q, lane)
-            if const_expr(not split):
-                peer_base_k = buffer_load(
-                    rsrc_p2p_output_k, lane, vec_width=1, dtype=T.i64
-                )
-                peer_base_v = buffer_load(
-                    rsrc_p2p_output_v, lane, vec_width=1, dtype=T.i64
-                )
-                fx.memref_store(peer_base_k, p2p_bases_k, lane)
-                fx.memref_store(peer_base_v, p2p_bases_v, lane)
         fx.barrier()
 
         rsrc_input_q = create_buffer_resource_from_addr(addr_input_q)
-        rsrc_input_k = create_buffer_resource_from_addr(addr_input_k)
-        rsrc_input_v = create_buffer_resource_from_addr(addr_input_v)
 
         def transport(
             input_rsrc, p2p_bases, addr_p2p_scale, codec, rotate=False, mode=""
@@ -964,18 +946,6 @@ def make_fused_a2a_kernel(
                 hadamard,
                 formats[0],
             )
-            if const_expr(not split):
-                transport(
-                    rsrc_input_k,
-                    p2p_bases_k,
-                    addr_p2p_scale_k,
-                    codecs[1],
-                    hadamard,
-                    formats[1],
-                )
-        if const_expr(not split):
-            transport(rsrc_input_v, p2p_bases_v, addr_p2p_scale_v, codecs[2])
-
         fx.rocdl.s_waitcnt(vmcnt=0)
 
         # All blocks must be resident: this is a grid-wide software barrier.
@@ -1004,38 +974,6 @@ def make_fused_a2a_kernel(
         fx.barrier()
 
     @flyc.kernel(known_block_size=[warp_num_per_block * 64, 1, 1])
-    def fused_a2a_push(
-        addr_input_q: fx.Int64,
-        addr_input_k: fx.Int64,
-        addr_input_v: fx.Int64,
-        addr_p2p_output_q: fx.Int64,
-        addr_p2p_output_k: fx.Int64,
-        addr_p2p_output_v: fx.Int64,
-        addr_p2p_scale_q: fx.Int64,
-        addr_p2p_scale_k: fx.Int64,
-        addr_p2p_scale_v: fx.Int64,
-        addr_xdb_mem: fx.Int64,
-        addr_p2p_xdb_mem: fx.Int64,
-        addr_xdb_flag: fx.Int64,
-        addr_grid_barrier: fx.Int64,
-    ):
-        push_body(
-            addr_input_q,
-            addr_input_k,
-            addr_input_v,
-            addr_p2p_output_q,
-            addr_p2p_output_k,
-            addr_p2p_output_v,
-            addr_p2p_scale_q,
-            addr_p2p_scale_k,
-            addr_p2p_scale_v,
-            addr_xdb_mem,
-            addr_p2p_xdb_mem,
-            addr_xdb_flag,
-            addr_grid_barrier,
-        )
-
-    @flyc.kernel(known_block_size=[warp_num_per_block * 64, 1, 1])
     def fused_a2a_single_push(
         addr_input: fx.Int64,
         addr_p2p_output: fx.Int64,
@@ -1045,7 +983,7 @@ def make_fused_a2a_kernel(
         addr_xdb_flag: fx.Int64,
         addr_grid_barrier: fx.Int64,
     ):
-        # The split specialization prunes K/V work, but retains the full handshake.
+        # The per-role launch retains the complete receive-acquire handshake.
         push_body(
             addr_input,
             addr_input,
@@ -1062,7 +1000,7 @@ def make_fused_a2a_kernel(
             addr_grid_barrier,
         )
 
-    return fused_a2a_single_push if split else fused_a2a_push
+    return fused_a2a_single_push
 
 
 def make_fused_a2a_jit(
@@ -1074,7 +1012,6 @@ def make_fused_a2a_jit(
     head_dim,
     block_num,
     warp_num_per_block,
-    split=False,
     quant=False,
     codec="e4m3",
     hadamard=False,
@@ -1092,7 +1029,6 @@ def make_fused_a2a_jit(
         head_dim=head_dim,
         block_num=block_num,
         warp_num_per_block=warp_num_per_block,
-        split=split,
         quant=quant,
         codec=codec,
         hadamard=hadamard,
@@ -1109,7 +1045,6 @@ def make_fused_a2a_jit(
         head_dim,
         block_num,
         warp_num_per_block,
-        split,
         quant,
         codec,
         hadamard,
@@ -1123,44 +1058,6 @@ def make_fused_a2a_jit(
 
     @flyc.jit
     def launch(
-        addr_input_q: fx.Int64,
-        addr_input_k: fx.Int64,
-        addr_input_v: fx.Int64,
-        addr_p2p_output_q: fx.Int64,
-        addr_p2p_output_k: fx.Int64,
-        addr_p2p_output_v: fx.Int64,
-        addr_p2p_scale_q: fx.Int64,
-        addr_p2p_scale_k: fx.Int64,
-        addr_p2p_scale_v: fx.Int64,
-        addr_xdb_mem: fx.Int64,
-        addr_p2p_xdb_mem: fx.Int64,
-        addr_xdb_flag: fx.Int64,
-        addr_grid_barrier: fx.Int64,
-        stream: Stream = Stream(None),  # noqa: B008
-    ):
-        _ = key
-        kernel(
-            addr_input_q,
-            addr_input_k,
-            addr_input_v,
-            addr_p2p_output_q,
-            addr_p2p_output_k,
-            addr_p2p_output_v,
-            addr_p2p_scale_q,
-            addr_p2p_scale_k,
-            addr_p2p_scale_v,
-            addr_xdb_mem,
-            addr_p2p_xdb_mem,
-            addr_xdb_flag,
-            addr_grid_barrier,
-        ).launch(
-            grid=(block_num, 1, 1),
-            block=(warp_num_per_block * 64, 1, 1),
-            stream=stream,
-        )
-
-    @flyc.jit
-    def launch_single(
         addr_input: fx.Int64,
         addr_p2p_output: fx.Int64,
         addr_p2p_scale: fx.Int64,
@@ -1185,7 +1082,7 @@ def make_fused_a2a_jit(
             stream=stream,
         )
 
-    return launch_single if split else launch
+    return launch
 
 
 def make_fused_a2a_dequant_jit(*, numel, return_packed=False, codec="e4m3"):

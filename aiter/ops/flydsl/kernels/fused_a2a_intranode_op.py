@@ -44,7 +44,7 @@ def _build_p2p_table(tensor, rank, world_size, device):
 class FusedA2AIntraNodeOp:
     """Own symmetric receive and handshake buffers for one tensor shape.
 
-    Set split=True for three ordered per-tensor launches.
+    Submit Q/K/V as three ordered per-role launches.
     Set quant to one codec for uniform Q/K/V quantization or a (Q/K, V) codec pair.
     hadamard=True applies normalized Walsh-Hadamard to Q/K before quantization
     (after norm/RoPE when fused). V is unchanged; the default is enabled for V4
@@ -58,12 +58,12 @@ class FusedA2AIntraNodeOp:
     (outputs, (q_scales, k_scales, v_scales)); otherwise results are dequantized to bf16.
     Scales follow the receive layout with one E8M0 byte per 32 adjacent values.
     Packed returns select MHA V4 bytes for all Q/K/V roles.
-    V4 V requires split=True and S divisible by 32. MXFP4 V uses token-axis
+    V4 V requires S divisible by 32. MXFP4 V uses token-axis
     scales in gather order and permuted 128-token tiles with 64B slack.
     E4M3 V uses BSHD bytes and one float32 descale per destination tensor;
     one extra launch exchanges send-side partial maxima before quantization.
     INT8/FP8/MXFP8 Q/K are BSHD; low-bit K uses padded tiles. MX scales are BSH4.
-    INT8/FP8 Q/K use split launches and per-tensor F32 descales, with no Q
+    INT8/FP8 Q/K use per-role launches and per-tensor F32 descales, with no Q
     multiplier. FP8 Q/K rotate; INT8 do not. MX Q/K rotate and Q folds
     softmax_scale * log2(e).
     All ranks must use the same mode and serialize calls on one stream.
@@ -80,7 +80,6 @@ class FusedA2AIntraNodeOp:
         dtype=torch.bfloat16,
         block_num=_DEFAULT_BLOCK_NUM,
         warp_num_per_block=_DEFAULT_WARP_NUM_PER_BLOCK,
-        split=False,
         quant: str | tuple[str, str] | None = None,
         return_packed=False,
         softmax_scale=None,
@@ -117,9 +116,6 @@ class FusedA2AIntraNodeOp:
             raise ValueError(
                 "return_packed=True requires quant to be set (a codec or codec pair); nothing to pack from a bf16 passthrough"
             )
-        self.split = split
-        if self.v4_output[2] and not self.split:
-            raise ValueError("V4 V output requires split=True")
         if self.v4_output[0] and (
             softmax_scale is None
             or not math.isfinite(softmax_scale)
@@ -201,8 +197,6 @@ class FusedA2AIntraNodeOp:
             or (mode in ("q", "k") and codec in ("int8", "e4m3"))
             for mode, codec in zip(self.v4_output, self.codecs)
         )
-        if any(self.v4_per_tensor) and not self.split:
-            raise ValueError("V4 per-tensor output requires split=True")
         if any(self.v4_per_tensor) and block_num * 4 % world_size:
             raise ValueError(
                 "V4 per-tensor output requires the wave count divisible by world_size"
@@ -302,7 +296,7 @@ class FusedA2AIntraNodeOp:
         self._reuse_launch = make_fused_a2a_reuse_jit(rank=rank, npes=world_size)
         self._reuse_compiled = None
 
-        role_count = 3 if self.split else 1
+        role_count = 3
         self._launches = tuple(
             make_fused_a2a_jit(
                 rank=rank,
@@ -313,15 +307,13 @@ class FusedA2AIntraNodeOp:
                 block_num=block_num,
                 warp_num_per_block=(
                     4
-                    if self.split
-                    and (self.v4_output[i] == "v" or self.v4_per_tensor[i])
+                    if self.v4_output[i] == "v" or self.v4_per_tensor[i]
                     else warp_num_per_block
                 ),
-                split=self.split,
                 quant=self.quant,
-                codec=self.codecs[i] if self.split else self.codecs,
-                hadamard=self.hadamard and (not self.split or i < 2),
-                v4_output=self.v4_output[i] if self.split else self.v4_output,
+                codec=self.codecs[i],
+                hadamard=self.hadamard and i < 2,
+                v4_output=self.v4_output[i],
                 q_multiplier=q_multiplier,
                 element_size=element_size,
                 return_packed=self.return_packed,
@@ -338,10 +330,9 @@ class FusedA2AIntraNodeOp:
                     head_dim=shape[3],
                     block_num=block_num,
                     warp_num_per_block=4,
-                    split=True,
                     quant=self.quant,
                     codec=self.codecs[i],
-                    hadamard=self.hadamard and (not self.split or i < 2),
+                    hadamard=self.hadamard and i < 2,
                     v4_output=self.v4_output[i],
                     v4_amax=True,
                     element_size=element_size,
@@ -361,8 +352,6 @@ class FusedA2AIntraNodeOp:
         Producers and prior consumers must be ordered before their side-stream
         reads/writes. The caller retains inputs until V completes on that stream.
         """
-        if not self.split or not self.quant:
-            raise ValueError("per-role submission requires quantized split transport")
         if role not in (0, 1, 2) or role != getattr(self, "_next_role", 0):
             raise ValueError("submit Q, K, V in order without interleaving trios")
         if input.dtype != self.dtype or tuple(input.shape) != self.shape:
@@ -400,11 +389,14 @@ class FusedA2AIntraNodeOp:
             self.grid_barrier.data_ptr(),
             stream,
         )
-        # Each existing split launch retains its complete receive-acquire handshake.
+        # Each per-role launch retains its complete receive-acquire handshake.
         self._submit_split_launch(role, args)
         self._next_role = (role + 1) % 3
         if role == 2:
-            if not self.return_packed:
+            if self.return_packed:
+                self._epoch += 1
+                return self.outputs_sets[parity], self.scales_sets[parity]
+            if self.quant:
                 bf16_outputs = self.bf16_outputs_sets[parity]
                 args = (
                     *(output.data_ptr() for output in self.outputs_sets[parity]),
@@ -424,7 +416,7 @@ class FusedA2AIntraNodeOp:
                 self._epoch += 1
                 return bf16_outputs
             self._epoch += 1
-            return self.outputs_sets[parity], self.scales_sets[parity]
+            return self.outputs_sets[parity]
         return None
 
     def _submit_split_launch(self, i, args):
@@ -445,87 +437,6 @@ class FusedA2AIntraNodeOp:
             )
         else:
             self._compiled[i](*args)
-
-    def __call__(self, q, k, v, stream=None):
-        inputs = (q, k, v)
-        for input in inputs:
-            if input.dtype != self.dtype or tuple(input.shape) != self.shape:
-                raise ValueError(
-                    f"expected contiguous {self.dtype} tensor with shape {self.shape}, "
-                    f"got {input.dtype} {tuple(input.shape)}"
-                )
-            if not input.is_cuda or not input.is_contiguous():
-                raise ValueError("input must be a contiguous CUDA tensor")
-        parity = self._epoch % 2
-        outputs = self.outputs_sets[parity]
-        stream = Stream(torch.cuda.current_stream() if stream is None else stream)
-        # Gate all writes, including per-tensor amax exchange, on consumer drain.
-        reuse_args = (
-            self.reuse_mem_sets[parity].data_ptr(),
-            self.p2p_reuse_mem_sets[parity].data_ptr(),
-            self.reuse_flags.data_ptr() + parity * self.reuse_flags.element_size(),
-            stream,
-        )
-        if self._reuse_compiled is None:
-            self._reuse_compiled = flyc.compile(
-                self._reuse_launch,
-                *(fx.Int64(arg) for arg in reuse_args[:-1]),
-                reuse_args[-1],
-            )
-        else:
-            self._reuse_compiled(*reuse_args)
-        sync_args = (
-            self.xdb_mem.data_ptr(),
-            self.p2p_xdb_mem.data_ptr(),
-            self.xdb_flag.data_ptr(),
-            self.grid_barrier.data_ptr(),
-            stream,
-        )
-        tables = self.p2p_outputs_sets[parity]
-        scale_tables = self.p2p_scales_sets[parity]
-        if self.split:
-            launch_args = tuple(
-                (
-                    input.data_ptr(),
-                    table.data_ptr(),
-                    scale_table.data_ptr(),
-                    *sync_args,
-                )
-                for input, table, scale_table in zip(inputs, tables, scale_tables)
-            )
-        else:
-            launch_args = (
-                (
-                    *(input.data_ptr() for input in inputs),
-                    *(table.data_ptr() for table in tables),
-                    *(table.data_ptr() for table in scale_tables),
-                    *sync_args,
-                ),
-            )
-        for i, args in enumerate(launch_args):
-            self._submit_split_launch(i, args)
-        if self._dequant_launch is not None:
-            bf16_outputs = self.bf16_outputs_sets[parity]
-            args = (
-                *(output.data_ptr() for output in outputs),
-                *(scale.data_ptr() for scale in self.scales_sets[parity]),
-                *(output.data_ptr() for output in bf16_outputs),
-                stream,
-            )
-            # The ordered in-hop launches have completed their receive-acquire handshake.
-            if self._dequant_compiled is None:
-                self._dequant_compiled = flyc.compile(
-                    self._dequant_launch,
-                    *(fx.Int64(arg) for arg in args[:-1]),
-                    args[-1],
-                )
-            else:
-                self._dequant_compiled(*args)
-            outputs = bf16_outputs
-        self._epoch += 1
-        if self.quant and self.return_packed:
-            return outputs, self.scales_sets[parity]
-        return outputs
 
 
 class FusedA2AOutIntraNodeOp:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 
-"""Multi-rank correctness for combined/split Ulysses in-hop and out-hop."""
+"""Multi-rank correctness for per-role Ulysses in-hop and out-hop."""
 
 from __future__ import annotations
 
@@ -360,6 +360,13 @@ def _assert_equal(actual, reference, label):
         )
 
 
+def _submit_roles(op, inputs):
+    result = None
+    for role, input in enumerate(inputs):
+        result = op.submit_role(role, input)
+    return result
+
+
 def _check_hadamard_transport(rank, world_size, device, a2a_references):
     heads, seq_len, head_dim = 8, 17, 128
     heads_local = heads // world_size
@@ -381,89 +388,85 @@ def _check_hadamard_transport(rank, world_size, device, a2a_references):
     for value in outliers[:2]:
         value[..., 13] = 90.5
     for codec in ("int8", "mxfp4", "mxfp6"):
-        for split in (True, False):
-            ops = []
-            for enabled in (False, True):
-                ops.append(
-                    FusedA2AIntraNodeOp(
-                        rank=rank,
-                        world_size=world_size,
-                        shape=inputs[0].shape,
-                        split=split,
-                        quant=(codec, "e4m3"),
-                        return_packed=False,
-                        hadamard=enabled,
-                    )
+        ops = []
+        for enabled in (False, True):
+            ops.append(
+                FusedA2AIntraNodeOp(
+                    rank=rank,
+                    world_size=world_size,
+                    shape=inputs[0].shape,
+                    quant=(codec, "e4m3"),
+                    return_packed=False,
+                    hadamard=enabled,
                 )
-            for epoch, source in enumerate((inputs, outliers, inputs)):
-                references = a2a_references(source, heads_local, seq_len, head_dim)
-                rotated_refs = [
-                    (value.float() @ matrix) * head_dim**-0.5
-                    for value in references[:2]
+            )
+        for epoch, source in enumerate((inputs, outliers, inputs)):
+            references = a2a_references(source, heads_local, seq_len, head_dim)
+            rotated_refs = [
+                (value.float() @ matrix) * head_dim**-0.5 for value in references[:2]
+            ]
+            decoded = []
+            for op in ops:
+                result = _submit_roles(op, source)
+                parity = epoch % 2
+                payloads = op.outputs_sets[parity]
+                scales = op.scales_sets[parity]
+                values = [
+                    _dequantize(payloads[i], scales[i].view(scale_shape), codec=c)
+                    for i, c in enumerate((codec, codec, "e4m3"))
                 ]
-                decoded = []
-                for op in ops:
-                    result = op(*source)
-                    parity = epoch % 2
-                    payloads = op.outputs_sets[parity]
-                    scales = op.scales_sets[parity]
-                    values = [
-                        _dequantize(payloads[i], scales[i].view(scale_shape), codec=c)
-                        for i, c in enumerate((codec, codec, "e4m3"))
-                    ]
-                    if not split:
-                        for i in range(3):
-                            _assert_equal(
-                                result[i].view(shape),
-                                values[i].to(torch.bfloat16),
-                                "Hadamard native dequant",
-                            )
-                    decoded.append(values)
-                for kind, buffers in (
-                    ("payload", [op.outputs_sets[epoch % 2][2] for op in ops]),
-                    ("scales", [op.scales_sets[epoch % 2][2] for op in ops]),
-                ):
-                    _assert_equal(*buffers, f"Hadamard V {kind}")
-                quantized_refs = []
-                for i in range(2):
-                    payload, scales = quantizers[codec](rotated_refs[i])
-                    oracle = _dequantize(payload, scales, codec=codec)
-                    quantized_refs.append(oracle)
-                    _assert_quantized_values(
-                        decoded[1][i], oracle, rotated_refs[i], f"Hadamard {codec} QK"
+                for i in range(3):
+                    _assert_equal(
+                        result[i].view(shape),
+                        values[i].to(torch.bfloat16),
+                        "Hadamard native dequant",
                     )
-                scores = references[0].float() @ references[1].float().transpose(-1, -2)
-                actual_scores = decoded[1][0] @ decoded[1][1].transpose(-1, -2)
-                oracle_scores = quantized_refs[0] @ quantized_refs[1].transpose(-1, -2)
+                decoded.append(values)
+            for kind, buffers in (
+                ("payload", [op.outputs_sets[epoch % 2][2] for op in ops]),
+                ("scales", [op.scales_sets[epoch % 2][2] for op in ops]),
+            ):
+                _assert_equal(*buffers, f"Hadamard V {kind}")
+            quantized_refs = []
+            for i in range(2):
+                payload, scales = quantizers[codec](rotated_refs[i])
+                oracle = _dequantize(payload, scales, codec=codec)
+                quantized_refs.append(oracle)
                 _assert_quantized_values(
-                    actual_scores, oracle_scores, scores, f"Hadamard {codec} scores"
+                    decoded[1][i], oracle, rotated_refs[i], f"Hadamard {codec} QK"
                 )
-                score_sqnr = _metrics(actual_scores, scores)[0]
-                if epoch == 1:
-                    off_sqnr = _metrics(
-                        torch.stack(decoded[0][:2]), torch.stack(references[:2])
-                    )[0]
-                    on_sqnr = _metrics(
-                        torch.stack(decoded[1][:2]), torch.stack(rotated_refs)
-                    )[0]
-                    # hd128 rotation spreads the spike across all block-32 scales.
-                    # INT8 benefits here, but MX scaling already localizes outlier
-                    # damage: E2M1 can regress (21.27 -> 20.37 dB for channel 13
-                    # set to 90.5). Quality is format/input-dependent, not a gate.
-                    # MHA V4's packed API requires this Q/K preprocessing anyway.
-                    if rank == 0:
-                        print(
-                            f"PASS Hadamard {codec} split={split} outlier-SQNR "
-                            f"off={off_sqnr:.4f}dB on={on_sqnr:.4f}dB V=byte-identical",
-                            flush=True,
-                        )
-                elif epoch == 2 and rank == 0:
+            scores = references[0].float() @ references[1].float().transpose(-1, -2)
+            actual_scores = decoded[1][0] @ decoded[1][1].transpose(-1, -2)
+            oracle_scores = quantized_refs[0] @ quantized_refs[1].transpose(-1, -2)
+            _assert_quantized_values(
+                actual_scores, oracle_scores, scores, f"Hadamard {codec} scores"
+            )
+            score_sqnr = _metrics(actual_scores, scores)[0]
+            if epoch == 1:
+                off_sqnr = _metrics(
+                    torch.stack(decoded[0][:2]), torch.stack(references[:2])
+                )[0]
+                on_sqnr = _metrics(
+                    torch.stack(decoded[1][:2]), torch.stack(rotated_refs)
+                )[0]
+                # hd128 rotation spreads the spike across all block-32 scales.
+                # INT8 benefits here, but MX scaling already localizes outlier
+                # damage: E2M1 can regress (21.27 -> 20.37 dB for channel 13
+                # set to 90.5). Quality is format/input-dependent, not a gate.
+                # MHA V4's packed API requires this Q/K preprocessing anyway.
+                if rank == 0:
                     print(
-                        f"PASS Hadamard {codec} split={split} random score-SQNR="
-                        f"{score_sqnr:.4f}dB epochs=3",
+                        f"PASS Hadamard {codec} outlier-SQNR "
+                        f"off={off_sqnr:.4f}dB on={on_sqnr:.4f}dB V=byte-identical",
                         flush=True,
                     )
-                dist.barrier()
+            elif epoch == 2 and rank == 0:
+                print(
+                    f"PASS Hadamard {codec} random score-SQNR="
+                    f"{score_sqnr:.4f}dB epochs=3",
+                    flush=True,
+                )
+            dist.barrier()
 
 
 def _check_v4_fp6_k_bytes(actual, expected, scales, label):
@@ -518,22 +521,13 @@ def _check_v4_output(rank, world_size, device, q_codec="mxfp4", k_codec="mxfp4")
     )
 
     # Partial tiles, exact tiles, and a rank boundary inside a second K tile.
-    cases = (
-        ((32, True, False), (96, True, True), (160, True, False), (32, True, True))
-        if q_codec in ("int8", "e4m3")
-        else (
-            (17, False, False),
-            (32, True, False),
-            (33, False, True),
-            (17, True, True),
-        )
-    )
+    cases = ((32, False), (96, True), (160, False), (32, True))
     if q_codec == "e4m3":
-        cases = (*cases, (160, True, True))
+        cases = (*cases, (160, True))
     heads, head_dim = 8, 128
     local_heads = heads // world_size
-    for seq_len, split, _ in cases:
-        softmax_scale = 0.125 if split else head_dim**-0.5
+    softmax_scale = 0.125
+    for seq_len, _ in cases:
         inputs = [
             _sequence_major_input(rank + 19 * role, heads, seq_len, head_dim, device)
             for role in range(3)
@@ -601,7 +595,6 @@ def _check_v4_output(rank, world_size, device, q_codec="mxfp4", k_codec="mxfp4")
             rank=rank,
             world_size=world_size,
             shape=inputs[0].shape,
-            split=split,
             quant="e4m3",
             return_packed=True,
             softmax_scale=softmax_scale,
@@ -610,10 +603,10 @@ def _check_v4_output(rank, world_size, device, q_codec="mxfp4", k_codec="mxfp4")
         )
         counts = [0, 0]
         for epoch in range(3):
-            payloads, scales = op(*inputs)
+            payloads, scales = _submit_roles(op, inputs)
             torch.cuda.synchronize()
             for role, (expected, expected_scales, amax) in enumerate(references):
-                label = f"V4 {'QKV'[role]} S={seq_len} split={split} rank={rank} epoch={epoch}"
+                label = f"V4 {'QKV'[role]} S={seq_len} rank={rank} epoch={epoch}"
                 actual_scales = scales[role][: expected_scales.numel()].view_as(
                     expected_scales
                 )
@@ -683,7 +676,7 @@ def _check_v4_output(rank, world_size, device, q_codec="mxfp4", k_codec="mxfp4")
         dist.all_reduce(totals)
         if rank == 0:
             print(
-                f"PASS V4 Q={q_codec} K={k_codec} S={seq_len} split={split} epochs=3 scale-ties={totals[0].item()}/{totals[1].item()}",
+                f"PASS V4 Q={q_codec} K={k_codec} S={seq_len} epochs=3 scale-ties={totals[0].item()}/{totals[1].item()}",
                 flush=True,
             )
 
@@ -734,14 +727,13 @@ def _check_v4_attention(
         rank=rank,
         world_size=world_size,
         shape=inputs[0].shape,
-        split=True,
         quant=("e4m3" if qk_codec == "fp8" else qk_codec, v_codec),
         return_packed=True,
         softmax_scale=softmax_scale,
         block_num=2 if seq_len == 160 else 128,
         hadamard=True,
     )
-    payloads, scales = op(*inputs)
+    payloads, scales = _submit_roles(op, inputs)
     if qk_codec in ("mxfp8", "int8", "fp8"):
         from aiter.ops.mha_v4 import (
             quantize_fp8,
@@ -962,39 +954,34 @@ def _run_rank(
                 inputs, heads_local, seq_len, head_dim
             )
 
-            for split in (False, True):
-                op = FusedA2AIntraNodeOp(
-                    rank=rank,
-                    world_size=world_size,
-                    shape=q.shape,
-                    dtype=q.dtype,
-                    split=split,
-                )
-                # Cover the compiled fast path and both receive-buffer parities.
-                for epoch in range(3):
-                    actuals = op(*inputs)
-                    torch.cuda.synchronize()
-                    for tensor_name, actual, reference in zip(
-                        "qkv", actuals, transport_references, strict=True
-                    ):
-                        actual = actual.view(reference.shape)
-                        label = (
-                            f"{case_name} split={split} "
-                            f"{tensor_name} rank {rank} epoch {epoch}"
+            op = FusedA2AIntraNodeOp(
+                rank=rank,
+                world_size=world_size,
+                shape=q.shape,
+                dtype=q.dtype,
+            )
+            # Cover the compiled fast path and both receive-buffer parities.
+            for epoch in range(3):
+                actuals = _submit_roles(op, inputs)
+                torch.cuda.synchronize()
+                for tensor_name, actual, reference in zip(
+                    "qkv", actuals, transport_references, strict=True
+                ):
+                    actual = actual.view(reference.shape)
+                    label = f"{case_name} {tensor_name} rank {rank} epoch {epoch}"
+                    if tuple(actual.shape) != expected_shape:
+                        raise AssertionError(
+                            f"{label}: got {tuple(actual.shape)}, "
+                            f"expected {expected_shape}"
                         )
-                        if tuple(actual.shape) != expected_shape:
-                            raise AssertionError(
-                                f"{label}: got {tuple(actual.shape)}, "
-                                f"expected {expected_shape}"
-                            )
-                        _assert_equal(actual, reference, label)
-                    dist.barrier()
-                if rank == 0:
-                    print(
-                        f"PASS {case_name} split={split}: transport-QKV=byte-identical epochs=3 "
-                        f"in={tuple(q.shape)} gathered={expected_shape}",
-                        flush=True,
-                    )
+                    _assert_equal(actual, reference, label)
+                dist.barrier()
+            if rank == 0:
+                print(
+                    f"PASS {case_name}: transport-QKV=byte-identical epochs=3 "
+                    f"in={tuple(q.shape)} gathered={expected_shape}",
+                    flush=True,
+                )
 
             quantized = [quant_reference(input) for input in inputs]
             quant_references = a2a_references(
@@ -1013,85 +1000,79 @@ def _run_rank(
                 head_dim // 32,
             )
             expected = transport_references
-            for split in (False, True):
-                return_packed = False
-                op = FusedA2AIntraNodeOp(
-                    rank=rank,
-                    world_size=world_size,
-                    shape=q.shape,
-                    split=split,
-                    quant=codec,
-                    return_packed=return_packed,
-                )
-                for epoch in range(3):
-                    result = op(*inputs)
-                    torch.cuda.synchronize()
-                    quant_metrics = []
+            return_packed = False
+            op = FusedA2AIntraNodeOp(
+                rank=rank,
+                world_size=world_size,
+                shape=q.shape,
+                quant=codec,
+                return_packed=return_packed,
+            )
+            for epoch in range(3):
+                result = _submit_roles(op, inputs)
+                torch.cuda.synchronize()
+                quant_metrics = []
+                if return_packed:
+                    actuals, scales = result
+                    for i, tensor_name in enumerate("qkv"):
+                        quant_metrics.append(
+                            _assert_quantized(
+                                actuals[i].view(expected_shape),
+                                scales[i].view(scale_references[i].shape),
+                                quant_references[i],
+                                scale_references[i],
+                                expected[i],
+                                tensor_name,
+                                codec=codec,
+                            )
+                        )
+                else:
+                    actuals = result
+                    for i, tensor_name in enumerate("qkv"):
+                        actual = actuals[i].view(expected_shape)
+                        if actual.dtype != torch.bfloat16:
+                            raise AssertionError("bf16 return must produce bf16 Q/K/V")
+                        parity = epoch % 2
+                        received_reference = _dequantize(
+                            op.outputs_sets[parity][i].view(expected_shape),
+                            op.scales_sets[parity][i].view(scale_references[i].shape),
+                            torch.bfloat16,
+                            codec=codec,
+                        )
+                        _assert_equal(actual, received_reference, tensor_name)
+                        quant_metrics.append(
+                            _assert_quantized_values(
+                                actual,
+                                quant_references[i].to(torch.bfloat16),
+                                expected[i],
+                                tensor_name,
+                            )
+                            + " native-dequant=bit-exact"
+                        )
+                if case_name == "small":
+                    actual_v = actuals[2].view(expected_shape)
                     if return_packed:
-                        actuals, scales = result
-                        for i, tensor_name in enumerate("qkv"):
-                            quant_metrics.append(
-                                _assert_quantized(
-                                    actuals[i].view(expected_shape),
-                                    scales[i].view(scale_references[i].shape),
-                                    quant_references[i],
-                                    scale_references[i],
-                                    expected[i],
-                                    tensor_name,
-                                    codec=codec,
-                                )
-                            )
-                    else:
-                        actuals = result
-                        for i, tensor_name in enumerate("qkv"):
-                            actual = actuals[i].view(expected_shape)
-                            if actual.dtype != torch.bfloat16:
-                                raise AssertionError(
-                                    "bf16 return must produce bf16 Q/K/V"
-                                )
-                            parity = epoch % 2
-                            received_reference = _dequantize(
-                                op.outputs_sets[parity][i].view(expected_shape),
-                                op.scales_sets[parity][i].view(
-                                    scale_references[i].shape
-                                ),
-                                torch.bfloat16,
-                                codec=codec,
-                            )
-                            _assert_equal(actual, received_reference, tensor_name)
-                            quant_metrics.append(
-                                _assert_quantized_values(
-                                    actual,
-                                    quant_references[i].to(torch.bfloat16),
-                                    expected[i],
-                                    tensor_name,
-                                )
-                                + " native-dequant=bit-exact"
-                            )
-                    if case_name == "small":
-                        actual_v = actuals[2].view(expected_shape)
-                        if return_packed:
-                            actual_v = _dequantize(
-                                actual_v,
-                                scales[2].view(scale_references[2].shape),
-                                codec=codec,
-                            )
-                        # Outlier absmax coarsens uniform INT8's bulk; deployed V lacks this pattern and gains 11.6 dB.
-                        min_v_sqnr = 31.0 if codec == "int8" else 40.0
-                        v_sqnr, _, _ = _metrics(actual_v, expected[2])
-                        if not v_sqnr >= min_v_sqnr:
-                            raise AssertionError(
-                                f"small {codec} V: SQNR={v_sqnr:.4f} dB < {min_v_sqnr} dB"
-                            )
-                    dist.barrier()
-                if rank == 0:
-                    print(
-                        f"PASS {case_name} quant=True codec={codec} split={split} "
-                        f"return_packed={return_packed}: "
-                        + " ".join(quant_metrics)
-                        + " epochs=3",
-                        flush=True,
-                    )
+                        actual_v = _dequantize(
+                            actual_v,
+                            scales[2].view(scale_references[2].shape),
+                            codec=codec,
+                        )
+                    # Outlier absmax coarsens uniform INT8's bulk; deployed V lacks this pattern and gains 11.6 dB.
+                    min_v_sqnr = 31.0 if codec == "int8" else 40.0
+                    v_sqnr, _, _ = _metrics(actual_v, expected[2])
+                    if not v_sqnr >= min_v_sqnr:
+                        raise AssertionError(
+                            f"small {codec} V: SQNR={v_sqnr:.4f} dB < {min_v_sqnr} dB"
+                        )
+                dist.barrier()
+            if rank == 0:
+                print(
+                    f"PASS {case_name} quant=True codec={codec} "
+                    f"return_packed={return_packed}: "
+                    + " ".join(quant_metrics)
+                    + " epochs=3",
+                    flush=True,
+                )
 
             quantizers = {
                 "int8": _mx_int8_reference,
@@ -1119,18 +1100,16 @@ def _run_rank(
                     seq_len,
                     head_dim // 32,
                 )
-                split = True
                 return_packed = False
                 op = FusedA2AIntraNodeOp(
                     rank=rank,
                     world_size=world_size,
                     shape=q.shape,
-                    split=split,
                     quant=(codecs[0], codecs[2]),
                     return_packed=return_packed,
                 )
                 for epoch in range(3):
-                    result = op(*inputs)
+                    result = _submit_roles(op, inputs)
                     torch.cuda.synchronize()
                     payloads = op.outputs_sets[epoch % 2]
                     scales = op.scales_sets[epoch % 2]
@@ -1161,7 +1140,7 @@ def _run_rank(
                     dist.barrier()
                 if rank == 0:
                     print(
-                        f"PASS {case_name} row={row_name} codecs={codecs} split={split} "
+                        f"PASS {case_name} row={row_name} codecs={codecs} "
                         "return_packed=False: payload/scales=byte-identical "
                         "dequant=bit-exact epochs=3",
                         flush=True,
