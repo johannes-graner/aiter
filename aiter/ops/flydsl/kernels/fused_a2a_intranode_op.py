@@ -108,6 +108,10 @@ class FusedA2AIntraNodeOp:
         else:
             self.codecs = ("e4m3",) * 3
         self.return_packed = return_packed
+        if self.return_packed and self.codecs[2] not in {"e4m3", "mxfp4"}:
+            raise ValueError(
+                f"packed V supports only e4m3 and mxfp4, got {self.codecs[2]!r}"
+            )
         # Single Hadamard gate for Q/K (V is never transformed). Default preserves the old
         # env behavior: on in V4 mode, off otherwise. The amax and quantize passes read this
         # same value, so the untransformed-amax/transformed-quant landmine is unrepresentable.
