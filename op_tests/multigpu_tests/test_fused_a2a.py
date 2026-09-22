@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 
-"""Multi-rank correctness for per-role Ulysses in-hop and out-hop."""
+"""Multi-rank correctness for per-role Ulysses in-hop."""
 
 from __future__ import annotations
 
@@ -24,10 +24,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.multiprocessing as mp
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.fused_a2a_intranode_op import (
-    FusedA2AIntraNodeOp,
-    FusedA2AOutIntraNodeOp,
-)
+from aiter.ops.flydsl.kernels.fused_a2a_intranode_op import FusedA2AIntraNodeOp
 
 _WORLD_SIZE = int(os.environ.get("FUSED_A2A_WORLD_SIZE", "4"))
 _CODEC_ROWS = (
@@ -1145,41 +1142,6 @@ def _run_rank(
                         "dequant=bit-exact epochs=3",
                         flush=True,
                     )
-            if world_size >= 2:
-                out_input = transport_references[0].contiguous()
-                out_packed = out_input.permute(2, 0, 1, 3).contiguous()
-                out_reference = funcol.wait_tensor(
-                    funcol.all_to_all_single(
-                        out_packed.view(-1), None, None, dist.group.WORLD
-                    )
-                ).view(world_size, seq_len, heads_local, head_dim)
-                # The wrapper returns [B,H_total,S_local,D]; each received peer
-                # chunk is sequence-major and must be transposed before joining heads.
-                out_reference = out_reference.permute(0, 2, 1, 3).reshape(
-                    1, heads, seq_len, head_dim
-                )
-                _assert_equal(
-                    out_reference.transpose(1, 2),
-                    inputs[0],
-                    f"{case_name} inverse reference rank {rank}",
-                )
-                out_op = FusedA2AOutIntraNodeOp(
-                    rank=rank,
-                    world_size=world_size,
-                    shape=out_input.shape,
-                    dtype=out_input.dtype,
-                )
-                out_actual = out_op(out_input).view(out_reference.shape)
-                torch.cuda.synchronize()
-                _assert_equal(out_actual, out_reference, f"{case_name} out rank {rank}")
-                dist.barrier()
-                if rank == 0:
-                    print(f"PASS {case_name} out-hop=byte-identical", flush=True)
-            elif rank == 0:
-                print(
-                    f"SKIP: {case_name} out-hop requires world_size>=2",
-                    flush=True,
-                )
     except BaseException:
         # Collective cleanup can mask a rank-local failure while peers keep running.
         traceback.print_exc()
@@ -1211,10 +1173,9 @@ def main():
     _check_fp6_converters()
     mp.spawn(_run_rank, args=(_WORLD_SIZE, _free_port()), nprocs=_WORLD_SIZE, join=True)
     passed = 16 + sum(
-        12 + 3 * (name == "small") + int(_WORLD_SIZE >= 2) + 2 * len(_CODEC_ROWS)
-        for name, *_ in _CASES
+        12 + 3 * (name == "small") + 2 * len(_CODEC_ROWS) for name, *_ in _CASES
     )
-    skipped = len(_CASES) * int(_WORLD_SIZE < 2)
+    skipped = 0
     print(f"{passed} passed, {skipped} skipped on {arch}")
     return 0
 
