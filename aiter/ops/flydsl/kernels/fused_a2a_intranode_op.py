@@ -80,7 +80,6 @@ class FusedA2AIntraNodeOp:
         dtype=torch.bfloat16,
         block_num=_DEFAULT_BLOCK_NUM,
         warp_num_per_block=_DEFAULT_WARP_NUM_PER_BLOCK,
-        fuse_norm_rope=True,
         split=False,
         quant: str | tuple[str, str] | None = None,
         return_packed=False,
@@ -303,10 +302,7 @@ class FusedA2AIntraNodeOp:
         self._reuse_launch = make_fused_a2a_reuse_jit(rank=rank, npes=world_size)
         self._reuse_compiled = None
 
-        self.fuse_norm_rope = fuse_norm_rope
-        roles = (
-            (fuse_norm_rope, fuse_norm_rope, False) if self.split else (fuse_norm_rope,)
-        )
+        role_count = 3 if self.split else 1
         self._launches = tuple(
             make_fused_a2a_jit(
                 rank=rank,
@@ -321,7 +317,6 @@ class FusedA2AIntraNodeOp:
                     and (self.v4_output[i] == "v" or self.v4_per_tensor[i])
                     else warp_num_per_block
                 ),
-                fuse_norm_rope=role,
                 split=self.split,
                 quant=self.quant,
                 codec=self.codecs[i] if self.split else self.codecs,
@@ -331,7 +326,7 @@ class FusedA2AIntraNodeOp:
                 element_size=element_size,
                 return_packed=self.return_packed,
             )
-            for i, role in enumerate(roles)
+            for i in range(role_count)
         )
         self._amax_launches = tuple(
             (
@@ -343,7 +338,6 @@ class FusedA2AIntraNodeOp:
                     head_dim=shape[3],
                     block_num=block_num,
                     warp_num_per_block=4,
-                    fuse_norm_rope=role,
                     split=True,
                     quant=self.quant,
                     codec=self.codecs[i],
@@ -356,12 +350,12 @@ class FusedA2AIntraNodeOp:
                 if self.v4_per_tensor[i]
                 else None
             )
-            for i, role in enumerate(roles)
+            for i in range(role_count)
         )
         self._amax_compiled = [None] * len(self._amax_launches)
         self._compiled = [None] * len(self._launches)
 
-    def submit_role(self, role, input, norm=None, cos=None, sin=None, stream=None):
+    def submit_role(self, role, input, stream=None):
         """Submit Q/K/V in order on one stream, retaining one parity for the trio.
 
         Producers and prior consumers must be ordered before their side-stream
@@ -375,27 +369,6 @@ class FusedA2AIntraNodeOp:
             raise ValueError(f"expected {self.dtype} input with shape {self.shape}")
         if not input.is_cuda or not input.is_contiguous():
             raise ValueError("input must be a contiguous CUDA tensor")
-        if self.fuse_norm_rope and role < 2:
-            hd = self.shape[2] * self.shape[3]
-            if (
-                norm is None
-                or norm.dtype != self.dtype
-                or tuple(norm.shape) != (hd,)
-                or not norm.is_cuda
-                or not norm.is_contiguous()
-            ):
-                raise ValueError("norm must be a contiguous CUDA bf16 head-row weight")
-            for table in (cos, sin):
-                if (
-                    table is None
-                    or table.dtype != torch.float32
-                    or tuple(table.shape) != (1, self.shape[1], 1, self.shape[3])
-                    or not table.is_cuda
-                    or not table.is_contiguous()
-                ):
-                    raise ValueError("RoPE tables must be contiguous CUDA fp32")
-        else:
-            norm = cos = sin = input
         torch_stream = torch.cuda.current_stream() if stream is None else stream
         if role and self._role_stream != torch_stream.cuda_stream:
             raise ValueError("all roles must use the same stream")
@@ -419,9 +392,6 @@ class FusedA2AIntraNodeOp:
                 self._reuse_compiled(*reuse_args)
         args = (
             input.data_ptr(),
-            norm.data_ptr(),
-            cos.data_ptr(),
-            sin.data_ptr(),
             self.p2p_outputs_sets[parity][role].data_ptr(),
             self.p2p_scales_sets[parity][role].data_ptr(),
             self.xdb_mem.data_ptr(),
@@ -476,9 +446,7 @@ class FusedA2AIntraNodeOp:
         else:
             self._compiled[i](*args)
 
-    def __call__(
-        self, q, k, v, norm_q=None, norm_k=None, cos=None, sin=None, stream=None
-    ):
+    def __call__(self, q, k, v, stream=None):
         inputs = (q, k, v)
         for input in inputs:
             if input.dtype != self.dtype or tuple(input.shape) != self.shape:
@@ -488,34 +456,6 @@ class FusedA2AIntraNodeOp:
                 )
             if not input.is_cuda or not input.is_contiguous():
                 raise ValueError("input must be a contiguous CUDA tensor")
-        if self.fuse_norm_rope:
-            hd = self.shape[2] * self.shape[3]
-            for name, weight in (("norm_q", norm_q), ("norm_k", norm_k)):
-                if (
-                    weight is None
-                    or weight.dtype != self.dtype
-                    or tuple(weight.shape) != (hd,)
-                ):
-                    raise ValueError(
-                        f"{name} must be contiguous bf16 with shape ({hd},)"
-                    )
-                if not weight.is_cuda or not weight.is_contiguous():
-                    raise ValueError(f"{name} must be a contiguous CUDA tensor")
-            expected_freq_shape = (1, self.shape[1], 1, self.shape[3])
-            for name, table in (("cos", cos), ("sin", sin)):
-                if (
-                    table is None
-                    or table.dtype != torch.float32
-                    or tuple(table.shape) != expected_freq_shape
-                ):
-                    raise ValueError(
-                        f"{name} must be contiguous fp32 with shape {expected_freq_shape}"
-                    )
-                if not table.is_cuda or not table.is_contiguous():
-                    raise ValueError(f"{name} must be a contiguous CUDA tensor")
-        else:
-            norm_q = norm_k = cos = sin = q
-
         parity = self._epoch % 2
         outputs = self.outputs_sets[parity]
         stream = Stream(torch.cuda.current_stream() if stream is None else stream)
@@ -547,25 +487,16 @@ class FusedA2AIntraNodeOp:
             launch_args = tuple(
                 (
                     input.data_ptr(),
-                    norm.data_ptr(),
-                    cos.data_ptr(),
-                    sin.data_ptr(),
                     table.data_ptr(),
                     scale_table.data_ptr(),
                     *sync_args,
                 )
-                for input, norm, table, scale_table in zip(
-                    inputs, (norm_q, norm_k, v), tables, scale_tables
-                )
+                for input, table, scale_table in zip(inputs, tables, scale_tables)
             )
         else:
             launch_args = (
                 (
                     *(input.data_ptr() for input in inputs),
-                    norm_q.data_ptr(),
-                    norm_k.data_ptr(),
-                    cos.data_ptr(),
-                    sin.data_ptr(),
                     *(table.data_ptr() for table in tables),
                     *(table.data_ptr() for table in scale_tables),
                     *sync_args,

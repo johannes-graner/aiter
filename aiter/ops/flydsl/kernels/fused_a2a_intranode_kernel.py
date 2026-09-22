@@ -10,9 +10,8 @@ import flydsl.expr as fx
 import mori.ir.flydsl as mori_shmem
 from flydsl.expr import T, const_expr, range_constexpr
 from flydsl.expr import math as fmath
-from flydsl.expr.arith import FastMathFlags
 from flydsl.expr.rocdl import readfirstlane
-from flydsl.expr.typing import ReductionOp, Stream
+from flydsl.expr.typing import Stream
 
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
@@ -330,7 +329,6 @@ def make_fused_a2a_kernel(
     head_dim,
     block_num,
     warp_num_per_block,
-    fuse_norm_rope,
     split=False,
     quant=False,
     codec="e4m3",
@@ -404,10 +402,6 @@ def make_fused_a2a_kernel(
         addr_input_q: fx.Int64,
         addr_input_k: fx.Int64,
         addr_input_v: fx.Int64,
-        addr_norm_q: fx.Int64,
-        addr_norm_k: fx.Int64,
-        addr_cos: fx.Int64,
-        addr_sin: fx.Int64,
         addr_p2p_output_q: fx.Int64,
         addr_p2p_output_k: fx.Int64,
         addr_p2p_output_v: fx.Int64,
@@ -455,264 +449,6 @@ def make_fused_a2a_kernel(
         rsrc_input_q = create_buffer_resource_from_addr(addr_input_q)
         rsrc_input_k = create_buffer_resource_from_addr(addr_input_k)
         rsrc_input_v = create_buffer_resource_from_addr(addr_input_v)
-        rsrc_norm_q = create_buffer_resource_from_addr(addr_norm_q)
-        rsrc_norm_k = create_buffer_resource_from_addr(addr_norm_k)
-        rsrc_cos = create_buffer_resource_from_addr(addr_cos)
-        rsrc_sin = create_buffer_resource_from_addr(addr_sin)
-        fm_fast = FastMathFlags.fast
-
-        def wave_reduce_add(value):
-            result = fx.Float32(value)
-            for shift in (32, 16, 8, 4, 2, 1):
-                result = result.addf(
-                    result.shuffle_xor(shift, block_threads), fastmath=fm_fast
-                )
-            return result
-
-        def process_qk(rsrc_input, rsrc_norm, p2p_bases, addr_p2p_scale, codec, mode):
-            wire_bytes = _transport_bytes(8, codec) if quant else 16
-            wire_words = wire_bytes // 4
-            row_nbytes = head_dim * wire_bytes // 8
-            rsrc_p2p_scale = create_buffer_resource_from_addr(addr_p2p_scale)
-            for seq in range(global_warp_id, seq_len, global_warp_num):
-                tiles = []
-                sq_acc = fx.Float32(0.0)
-                row_base = seq * hd
-                head_offset = (lane * vec) % head_dim
-                freq_offset = seq * head_dim + head_offset
-                cos_f = fx.Vector(
-                    buffer_load(rsrc_cos, freq_offset, vec_width=4, dtype=T.f32)
-                )
-                cos_f_hi = fx.Vector(
-                    buffer_load(rsrc_cos, freq_offset + 4, vec_width=4, dtype=T.f32)
-                )
-                sin_f = fx.Vector(
-                    buffer_load(rsrc_sin, freq_offset, vec_width=4, dtype=T.f32)
-                )
-                sin_f_hi = fx.Vector(
-                    buffer_load(rsrc_sin, freq_offset + 4, vec_width=4, dtype=T.f32)
-                )
-                for tile_idx in range_constexpr(n_tiles):
-                    element_offset = row_base + tile_idx * tile + lane * vec
-                    values = fx.Vector(
-                        buffer_load(
-                            rsrc_input, element_offset, vec_width=vec, dtype=T.bf16
-                        )
-                    )
-                    tiles.append(values)
-                    values_f = values.to(fx.Float32)
-                    sq_acc = sq_acc.addf(
-                        fx.Float32(
-                            (values_f * values_f).reduce(
-                                ReductionOp.ADD, fastmath=fm_fast
-                            )
-                        ),
-                        fastmath=fm_fast,
-                    )
-                rstd = fmath.rsqrt(
-                    wave_reduce_add(sq_acc) * (1.0 / hd) + 1.0e-6,
-                    fastmath=fm_fast,
-                )
-                for batch_start in range_constexpr(0, n_tiles, _PUSH_PIPELINE_DEPTH):
-                    outputs = []
-                    scales = []
-                    destinations = []
-                    batch_size = min(_PUSH_PIPELINE_DEPTH, n_tiles - batch_start)
-                    for batch_idx in range_constexpr(batch_size):
-                        tile_idx = batch_start + batch_idx
-                        col = tile_idx * tile + lane * vec
-                        weights = fx.Vector(
-                            buffer_load(rsrc_norm, col, vec_width=vec, dtype=T.bf16)
-                        ).to(fx.Float32)
-                        values_f = tiles[tile_idx].to(fx.Float32)
-                        scaled = [
-                            values_f[i] * rstd * weights[i]
-                            for i in range_constexpr(vec)
-                        ]
-                        rotated = [None] * vec
-                        for pair in range_constexpr(vec // 2):
-                            even = scaled[2 * pair]
-                            odd = scaled[2 * pair + 1]
-                            cos_even = (
-                                cos_f[2 * pair] if pair < 2 else cos_f_hi[2 * pair - 4]
-                            )
-                            sin_odd = (
-                                sin_f[2 * pair + 1]
-                                if pair < 2
-                                else sin_f_hi[2 * pair - 3]
-                            )
-                            rotated[2 * pair] = even * cos_even - odd * sin_odd
-                            rotated[2 * pair + 1] = even * sin_odd + odd * cos_even
-                        if const_expr(mode):
-                            # Match the BF16 input boundary of the V4 HIP packers.
-                            rotated = [
-                                value.to(fx.BFloat16).to(fx.Float32)
-                                for value in rotated
-                            ]
-                        if const_expr(hadamard):
-                            rotated = _hadamard_head(rotated, lane, head_dim)
-                        if const_expr(mode and codec == "mxfp8"):
-                            rotated = rotated.to(fx.BFloat16).to(fx.Float32)
-                        if const_expr(mode):
-                            multiplier = q_multiplier if mode == "q" else 1.0
-                            rotated = (
-                                (rotated * multiplier).to(fx.BFloat16).to(fx.Float32)
-                            )
-                        if const_expr(quant):
-                            amax = fx.Float32(0.0)
-                            for i in range_constexpr(vec):
-                                amax = amax.maximumf(fmath.absf(rotated[i]))
-                            # Four adjacent vec=8 lanes own one post-RoPE MX block.
-                            for shift in (1, 2):
-                                amax = amax.maximumf(amax.shuffle_xor(shift, 64))
-                            scale = (
-                                _v4_fp6_scale(amax)
-                                if mode and codec == "mxfp6"
-                                else (
-                                    _v4_fp8_scale(amax)
-                                    if mode and codec == "mxfp8"
-                                    else _transport_scale(amax, codec)
-                                )
-                            )
-                            reciprocal = ((fx.Int32(254) - scale) << 23).bitcast(
-                                fx.Float32
-                            )
-                            packed = []
-                            for pair in range_constexpr(vec // 2):
-                                packed.append(
-                                    _pack_transport_pair(
-                                        rotated[2 * pair] * reciprocal,
-                                        rotated[2 * pair + 1] * reciprocal,
-                                        codec,
-                                    )
-                                )
-                            outputs.append(
-                                _pack_v4_fp6(rotated, reciprocal)
-                                if mode and codec == "mxfp6"
-                                else _pack_transport_words(packed, codec)
-                            )
-                            scales.append(scale.to(fx.Int8))
-                        else:
-                            outputs.append(
-                                fx.Vector.from_elements(
-                                    [value.ir_value() for value in rotated],
-                                    dtype=fx.Float32,
-                                ).to(fx.BFloat16)
-                            )
-                        destinations.append(tile_idx)
-                    lane_group = lane >> 4
-                    lane_in_group = lane & 15
-                    for batch_idx in range_constexpr(batch_size):
-                        tile_idx = destinations[batch_idx]
-                        for group in range_constexpr(4):
-                            if lane_group == group:
-                                head = tile_idx * 4 + group
-                                dest_pe = head // heads_local
-                                local_head = head % heads_local
-                                dst_row = local_head * seq_full + rank * seq_len + seq
-                                peer_base = fx.memref_load(p2p_bases, dest_pe)
-                                dst_byte = (
-                                    v4_word_offset(
-                                        local_head, rank * seq_len + seq, 0, mode, codec
-                                    )
-                                    * 4
-                                    if mode
-                                    else dst_row * row_nbytes
-                                )
-                                dst_addr = fx.Uint64(
-                                    peer_base
-                                    + fx.Int64(
-                                        0
-                                        if mode == "k" and codec == "mxfp6"
-                                        else dst_byte
-                                    )
-                                )
-                                dst_addr_lo = readfirstlane(T.i32, fx.Uint32(dst_addr))
-                                dst_addr_hi = readfirstlane(
-                                    T.i32, fx.Uint32(dst_addr >> 32)
-                                )
-                                uniform_dst_addr = (
-                                    fx.Uint64(dst_addr_hi) << 32
-                                ) | fx.Uint64(dst_addr_lo)
-                                rsrc_dst = create_buffer_resource_from_addr(
-                                    uniform_dst_addr,
-                                    num_records_bytes=(
-                                        heads_local * k_tiles * 17408
-                                        if mode == "k" and codec == "mxfp6"
-                                        else (
-                                            6160
-                                            if mode == "k" and codec == "mxfp4"
-                                            else row_nbytes
-                                        )
-                                    ),
-                                )
-                                if const_expr(mode == "k" and codec == "mxfp6"):
-                                    _store_v4_fp6_k(
-                                        outputs[batch_idx],
-                                        scales[batch_idx],
-                                        rsrc_dst,
-                                        dst_byte // 4,
-                                        rank * seq_len + seq,
-                                        lane_in_group,
-                                    )
-                                elif const_expr(mode and codec == "mxfp6"):
-                                    _store_v4_fp6_q(
-                                        outputs[batch_idx],
-                                        rsrc_dst,
-                                        (lane_in_group // 4) * 6
-                                        + (lane_in_group % 2) * 3,
-                                        lane_in_group,
-                                    )
-                                elif const_expr(quant and codec == "mxfp6"):
-                                    _store_fp6(
-                                        outputs[batch_idx], rsrc_dst, lane_in_group
-                                    )
-                                else:
-                                    store_word = (
-                                        (lane_in_group // 4) * 512 + lane_in_group % 4
-                                        if mode == "k" and codec == "mxfp4"
-                                        else lane_in_group
-                                        * (wire_words if quant else 8)
-                                    )
-                                    buffer_store(
-                                        outputs[batch_idx], rsrc_dst, store_word
-                                    )
-                                if const_expr(quant):
-                                    scale_base = buffer_load(
-                                        rsrc_p2p_scale,
-                                        dest_pe,
-                                        vec_width=1,
-                                        dtype=T.i64,
-                                    )
-                                    scale_row = (
-                                        (rank * seq_len + seq) * heads_local
-                                        + local_head
-                                        if mode
-                                        else dst_row
-                                    )
-                                    scale_addr = fx.Uint64(
-                                        scale_base
-                                        + fx.Int64(scale_row * (head_dim // 32))
-                                    )
-                                    scale_lo = readfirstlane(
-                                        T.i32, fx.Uint32(scale_addr)
-                                    )
-                                    scale_hi = readfirstlane(
-                                        T.i32, fx.Uint32(scale_addr >> 32)
-                                    )
-                                    uniform_scale_addr = (
-                                        fx.Uint64(scale_hi) << 32
-                                    ) | fx.Uint64(scale_lo)
-                                    rsrc_scale = create_buffer_resource_from_addr(
-                                        uniform_scale_addr,
-                                        num_records_bytes=head_dim // 32,
-                                    )
-                                    if lane_in_group % 4 == 0:
-                                        buffer_store(
-                                            scales[batch_idx],
-                                            rsrc_scale,
-                                            lane_in_group // 4,
-                                        )
 
         def transport(
             input_rsrc, p2p_bases, addr_p2p_scale, codec, rotate=False, mode=""
@@ -919,7 +655,6 @@ def make_fused_a2a_kernel(
             ):
                 seq = fx.Int32(seq)
                 tiles = []
-                sq_acc = fx.Float32(0.0)
                 for tile_idx in range_constexpr(n_tiles):
                     values = fx.Vector(
                         buffer_load(
@@ -930,70 +665,9 @@ def make_fused_a2a_kernel(
                         )
                     ).to(fx.Float32)
                     tiles.append(values)
-                    if const_expr(fuse_norm_rope):
-                        sq_acc = sq_acc.addf(
-                            fx.Float32(
-                                (values * values).reduce(
-                                    ReductionOp.ADD, fastmath=fm_fast
-                                )
-                            ),
-                            fastmath=fm_fast,
-                        )
-                if const_expr(fuse_norm_rope):
-                    rstd = fmath.rsqrt(
-                        wave_reduce_add(sq_acc) * (1.0 / hd) + 1.0e-6,
-                        fastmath=fm_fast,
-                    )
-                    freq = seq * head_dim + (lane * vec) % head_dim
-                    cos_lo = fx.Vector(
-                        buffer_load(rsrc_cos, freq, vec_width=4, dtype=T.f32)
-                    )
-                    cos_hi = fx.Vector(
-                        buffer_load(rsrc_cos, freq + 4, vec_width=4, dtype=T.f32)
-                    )
-                    sin_lo = fx.Vector(
-                        buffer_load(rsrc_sin, freq, vec_width=4, dtype=T.f32)
-                    )
-                    sin_hi = fx.Vector(
-                        buffer_load(rsrc_sin, freq + 4, vec_width=4, dtype=T.f32)
-                    )
                 current = state[0]
                 for tile_idx in range_constexpr(n_tiles):
                     values = tiles[tile_idx]
-                    if const_expr(fuse_norm_rope):
-                        weights = fx.Vector(
-                            buffer_load(
-                                rsrc_norm_q,
-                                tile_idx * tile + lane * vec,
-                                vec_width=vec,
-                                dtype=T.bf16,
-                            )
-                        ).to(fx.Float32)
-                        scaled = [values[i] * rstd * weights[i] for i in range(vec)]
-                        rotated = []
-                        for pair in range_constexpr(4):
-                            c = cos_lo[2 * pair] if pair < 2 else cos_hi[2 * pair - 4]
-                            s = (
-                                sin_lo[2 * pair + 1]
-                                if pair < 2
-                                else sin_hi[2 * pair - 3]
-                            )
-                            even, odd = scaled[2 * pair], scaled[2 * pair + 1]
-                            if const_expr(codecs[0] == "e4m3"):
-                                rotated.extend(
-                                    [
-                                        fx.Float32(fmath.fma(even, c, -(odd * s))),
-                                        fx.Float32(fmath.fma(even, s, odd * c)),
-                                    ]
-                                )
-                            else:
-                                rotated.extend([even * c - odd * s, even * s + odd * c])
-                        # Both packers consume the BF16 norm/RoPE boundary.
-                        values = (
-                            fx.Vector.from_elements(rotated, fx.Float32)
-                            .to(fx.BFloat16)
-                            .to(fx.Float32)
-                        )
                     if const_expr(codecs[0] == "e4m3" and hadamard):
                         # quantize_fp8_rotated materializes BF16 after normalized WHT;
                         # neither per-tensor recipe folds the MX Q multiplier.
@@ -1281,24 +955,6 @@ def make_fused_a2a_kernel(
             transport_v4_fp8_v()
         elif const_expr(formats[0] == "v"):
             transport_v4_v()
-        elif const_expr(fuse_norm_rope):
-            process_qk(
-                rsrc_input_q,
-                rsrc_norm_q,
-                p2p_bases_q,
-                addr_p2p_scale_q,
-                codecs[0],
-                formats[0],
-            )
-            if const_expr(not split):
-                process_qk(
-                    rsrc_input_k,
-                    rsrc_norm_k,
-                    p2p_bases_k,
-                    addr_p2p_scale_k,
-                    codecs[1],
-                    formats[1],
-                )
         else:
             transport(
                 rsrc_input_q,
@@ -1352,10 +1008,6 @@ def make_fused_a2a_kernel(
         addr_input_q: fx.Int64,
         addr_input_k: fx.Int64,
         addr_input_v: fx.Int64,
-        addr_norm_q: fx.Int64,
-        addr_norm_k: fx.Int64,
-        addr_cos: fx.Int64,
-        addr_sin: fx.Int64,
         addr_p2p_output_q: fx.Int64,
         addr_p2p_output_k: fx.Int64,
         addr_p2p_output_v: fx.Int64,
@@ -1371,10 +1023,6 @@ def make_fused_a2a_kernel(
             addr_input_q,
             addr_input_k,
             addr_input_v,
-            addr_norm_q,
-            addr_norm_k,
-            addr_cos,
-            addr_sin,
             addr_p2p_output_q,
             addr_p2p_output_k,
             addr_p2p_output_v,
@@ -1390,9 +1038,6 @@ def make_fused_a2a_kernel(
     @flyc.kernel(known_block_size=[warp_num_per_block * 64, 1, 1])
     def fused_a2a_single_push(
         addr_input: fx.Int64,
-        addr_norm: fx.Int64,
-        addr_cos: fx.Int64,
-        addr_sin: fx.Int64,
         addr_p2p_output: fx.Int64,
         addr_p2p_scale: fx.Int64,
         addr_xdb_mem: fx.Int64,
@@ -1405,10 +1050,6 @@ def make_fused_a2a_kernel(
             addr_input,
             addr_input,
             addr_input,
-            addr_norm,
-            addr_norm,
-            addr_cos,
-            addr_sin,
             addr_p2p_output,
             addr_p2p_output,
             addr_p2p_output,
@@ -1433,7 +1074,6 @@ def make_fused_a2a_jit(
     head_dim,
     block_num,
     warp_num_per_block,
-    fuse_norm_rope,
     split=False,
     quant=False,
     codec="e4m3",
@@ -1452,7 +1092,6 @@ def make_fused_a2a_jit(
         head_dim=head_dim,
         block_num=block_num,
         warp_num_per_block=warp_num_per_block,
-        fuse_norm_rope=fuse_norm_rope,
         split=split,
         quant=quant,
         codec=codec,
@@ -1470,7 +1109,6 @@ def make_fused_a2a_jit(
         head_dim,
         block_num,
         warp_num_per_block,
-        fuse_norm_rope,
         split,
         quant,
         codec,
@@ -1488,10 +1126,6 @@ def make_fused_a2a_jit(
         addr_input_q: fx.Int64,
         addr_input_k: fx.Int64,
         addr_input_v: fx.Int64,
-        addr_norm_q: fx.Int64,
-        addr_norm_k: fx.Int64,
-        addr_cos: fx.Int64,
-        addr_sin: fx.Int64,
         addr_p2p_output_q: fx.Int64,
         addr_p2p_output_k: fx.Int64,
         addr_p2p_output_v: fx.Int64,
@@ -1509,10 +1143,6 @@ def make_fused_a2a_jit(
             addr_input_q,
             addr_input_k,
             addr_input_v,
-            addr_norm_q,
-            addr_norm_k,
-            addr_cos,
-            addr_sin,
             addr_p2p_output_q,
             addr_p2p_output_k,
             addr_p2p_output_v,
@@ -1532,9 +1162,6 @@ def make_fused_a2a_jit(
     @flyc.jit
     def launch_single(
         addr_input: fx.Int64,
-        addr_norm: fx.Int64,
-        addr_cos: fx.Int64,
-        addr_sin: fx.Int64,
         addr_p2p_output: fx.Int64,
         addr_p2p_scale: fx.Int64,
         addr_xdb_mem: fx.Int64,
@@ -1546,9 +1173,6 @@ def make_fused_a2a_jit(
         _ = key
         kernel(
             addr_input,
-            addr_norm,
-            addr_cos,
-            addr_sin,
             addr_p2p_output,
             addr_p2p_scale,
             addr_xdb_mem,
