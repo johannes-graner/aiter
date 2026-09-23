@@ -24,7 +24,7 @@ from .communication_ops_utils import (
 )
 from .quant_utils import emit_f32_to_e2m1, emit_f32_to_e2m3, emit_mx_e8m0_scale
 
-_JIT_SCHEMA_VERSION = "v28-lean-v3"
+_JIT_CACHE_TAG = "fused_a2a_intranode"
 _TRANSPORT_CHUNK_BYTES = 16
 _PUSH_PIPELINE_DEPTH = 16
 
@@ -59,7 +59,7 @@ def make_fused_a2a_reuse_jit(*, rank, npes):
         if tid == 0:
             atomic_add_global_at(addr_ready_flag, fx.Int64(1))
 
-    key = (rank, npes, _JIT_SCHEMA_VERSION)
+    key = (rank, npes, _JIT_CACHE_TAG)
 
     @flyc.jit
     def launch(
@@ -1031,7 +1031,7 @@ def make_fused_a2a_jit(
         v4_output,
         q_multiplier,
         v4_amax,
-        _JIT_SCHEMA_VERSION,
+        _JIT_CACHE_TAG,
     )
 
     @flyc.jit
@@ -1067,7 +1067,7 @@ def make_fused_a2a_dequant_jit(*, numel, codec="e4m3"):
     block_threads = 256
     vec = 8
     codecs = (codec,) * 3 if isinstance(codec, str) else codec
-    key = (numel, codecs, _JIT_SCHEMA_VERSION)
+    key = (numel, codecs, _JIT_CACHE_TAG)
 
     @flyc.jit
     def dequant_one(
