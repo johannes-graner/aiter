@@ -16,6 +16,7 @@ from mori.shmem import mori_shmem_create_tensor
 
 from aiter.ops.mha_v4 import AttentionPack
 
+from .communication_ops_host_utils import build_p2p_table
 from .kernels.attention_a2a_intranode_kernel import (
     _transport_bytes,
     make_attention_a2a_dequant_jit,
@@ -36,13 +37,6 @@ def _role_format(return_packed, role):
 @functools.cache
 def _device_cu_count(device_index):
     return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
-def _build_p2p_table(tensor, rank, world_size, device):
-    table = torch.zeros(world_size, dtype=torch.int64, device=device)
-    for peer in range(world_size):
-        table[peer] = ms.shmem_ptr_p2p(tensor.data_ptr(), rank, peer)
-    return table
 
 
 def _require_raw_buffer_extent(role, extent):
@@ -403,17 +397,17 @@ class AttentionA2AIntraNodeOp:
         ms.shmem_barrier_all()
         self.p2p_outputs_sets = tuple(
             tuple(
-                _build_p2p_table(output, rank, world_size, device) for output in outputs
+                build_p2p_table(output, rank, world_size, device) for output in outputs
             )
             for outputs in self.outputs_sets
         )
         self.p2p_scales_sets = tuple(
-            tuple(_build_p2p_table(scale, rank, world_size, device) for scale in scales)
+            tuple(build_p2p_table(scale, rank, world_size, device) for scale in scales)
             for scales in self.scale_storage_sets
         )
-        self.p2p_xdb_mem = _build_p2p_table(self.xdb_mem, rank, world_size, device)
+        self.p2p_xdb_mem = build_p2p_table(self.xdb_mem, rank, world_size, device)
         self.p2p_reuse_mem_sets = tuple(
-            _build_p2p_table(ready_mem, rank, world_size, device)
+            build_p2p_table(ready_mem, rank, world_size, device)
             for ready_mem in self.reuse_mem_sets
         )
         ms.shmem_barrier_all()

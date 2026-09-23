@@ -10,7 +10,6 @@ import flydsl.expr as fx
 import mori.ir.flydsl as mori_shmem
 from flydsl.expr import T, const_expr, range_constexpr
 from flydsl.expr import math as fmath
-from flydsl.expr.rocdl import readfirstlane
 from flydsl.expr.typing import Stream
 
 from aiter.ops.mha_v4 import AttentionPack
@@ -22,6 +21,7 @@ from .communication_ops_utils import (
     fence_system_acquire,
     spin_until_ge_i64,
     store_i64_global_system,
+    wave_uniform_i64,
 )
 from .quant_utils import emit_f32_to_e2m1, emit_f32_to_e2m3, emit_mx_e8m0_scale
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
@@ -76,13 +76,6 @@ def make_attention_a2a_reuse_jit(*, rank, npes):
         ).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
 
     return launch
-
-
-def _uniform_pointer(base):
-    base = fx.Uint64(base)
-    lo = readfirstlane(T.i32, fx.Uint32(base))
-    hi = readfirstlane(T.i32, fx.Uint32(base >> 32))
-    return (fx.Uint64(hi) << 32) | fx.Uint64(lo)
 
 
 def _int8_e8m0_scale(amax):
@@ -444,7 +437,7 @@ def make_attention_a2a_kernel(
             dest_pe = global_warp_id % npes
             peer_warp_id = global_warp_id // npes
             peer_base = fx.Uint64(fx.memref_load(p2p_bases, dest_pe))
-            uniform_peer_base = _uniform_pointer(peer_base)
+            uniform_peer_base = wave_uniform_i64(peer_base)
             rsrc_dst = create_buffer_resource_from_addr(
                 uniform_peer_base,
                 num_records_bytes=(
@@ -456,7 +449,7 @@ def make_attention_a2a_kernel(
             if const_expr(quant):
                 p2p_scale = ptr_buf_tensor(addr_p2p_scale, fx.Int64)
                 scale_base = fx.Uint64(buf_copy_load(p2p_scale, dest_pe, fx.Int64))
-                uniform_scale_base = _uniform_pointer(scale_base)
+                uniform_scale_base = wave_uniform_i64(scale_base)
                 rsrc_scale = create_buffer_resource_from_addr(
                     uniform_scale_base,
                     num_records_bytes=total_chunks * elements_per_chunk // 32,
@@ -633,7 +626,7 @@ def make_attention_a2a_kernel(
                     buf_copy_store(local_scales, 0, scale, fx.Float32)
 
             base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
-            output = create_buffer_resource_from_addr(_uniform_pointer(base))
+            output = create_buffer_resource_from_addr(wave_uniform_i64(base))
             maximum = fx.Float32(0.0)
             # Each 16-lane group owns one (row, destination head) pair, so every lane loads
             # an owned head and the Hadamard lane groups stay head-aligned.
@@ -763,7 +756,7 @@ def make_attention_a2a_kernel(
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
                     buf_copy_store(local_scales, 0, scale, fx.Float32)
                 base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
-                output = create_buffer_resource_from_addr(_uniform_pointer(base))
+                output = create_buffer_resource_from_addr(wave_uniform_i64(base))
                 for chunk in range(
                     peer_warp * 64 + lane,
                     fx.Int32(peer_chunks),
@@ -805,12 +798,12 @@ def make_attention_a2a_kernel(
                 local_head = head % heads_local
                 peer_base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
                 rsrc_dst = create_buffer_resource_from_addr(
-                    _uniform_pointer(peer_base),
+                    wave_uniform_i64(peer_base),
                     num_records_bytes=heads_local * k_tiles * 8192 + 64,
                 )
                 scale_base = fx.Uint64(buf_copy_load(scale_table, dest_pe, fx.Int64))
                 rsrc_scale = create_buffer_resource_from_addr(
-                    _uniform_pointer(scale_base),
+                    wave_uniform_i64(scale_base),
                     num_records_bytes=heads_local * k_tiles * 512,
                 )
                 for quarter in range_constexpr(4):
