@@ -60,9 +60,11 @@ class FusedA2AIntraNodeOp:
     Quantized calls return locally dequantized bf16 Q/K/V by default.
     Set return_packed=True for MHA V4 bytes in
     (outputs, (q_scales, k_scales, v_scales)); otherwise results are dequantized to bf16.
-    Packed outputs use role-specific scale layouts: MXFP4 V uses token-axis scales
-    in gather order, and E4M3 V uses one float32 descale per destination tensor.
-    hadamard=True applies normalized Walsh-Hadamard to Q/K before quantization;
+    e4m3 is the device's native FP8 (E4M3FNUZ on gfx942, OCP E4M3FN on gfx950).
+    Packed MX formats are gfx950-only. Packed outputs use role-specific scale layouts:
+    MXFP4 V uses token-axis scales in gather order, and E4M3 V uses one float32
+    descale per destination tensor. hadamard=True applies normalized Walsh-Hadamard
+    to Q/K before quantization;
     V is unchanged. The default is enabled for packed output and disabled otherwise.
     Packed INT8 does not apply Hadamard rotation. MX Q folds softmax_scale * log2(e).
     All ranks must use the same mode and serialize calls on one stream.
@@ -103,9 +105,29 @@ class FusedA2AIntraNodeOp:
         else:
             self.codecs = ("e4m3",) * 3
         self.return_packed = return_packed
+        device_index = torch.cuda.current_device()
+        self.device = torch.device("cuda", device_index)
+        arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
+        if arch not in {"gfx942", "gfx950"}:
+            raise RuntimeError(
+                f"fused A2A intranode requires gfx942 or gfx950, got {arch}"
+            )
+        self.fp8_fnuz = arch == "gfx942"
         if self.return_packed and self.codecs[2] not in {"e4m3", "mxfp4"}:
             raise ValueError(
                 f"packed V supports only e4m3 and mxfp4, got {self.codecs[2]!r}"
+            )
+        if (
+            self.return_packed
+            and self.fp8_fnuz
+            and self.codecs
+            not in {
+                ("int8", "int8", "e4m3"),
+                ("e4m3", "e4m3", "e4m3"),
+            }
+        ):
+            raise ValueError(
+                "gfx942 packed output supports only int8/e4m3 and e4m3/e4m3"
             )
         # Amax and payload quantization must apply identical Q/K preprocessing.
         if hadamard is None:
@@ -142,11 +164,6 @@ class FusedA2AIntraNodeOp:
             )
         if block_num <= 0 or warp_num_per_block <= 0:
             raise ValueError("launch geometry must be positive")
-        device_index = torch.cuda.current_device()
-        self.device = torch.device("cuda", device_index)
-        arch = torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
-        if arch != "gfx950":
-            raise RuntimeError(f"fused A2A intranode requires gfx950, got {arch}")
         cu_count = _device_cu_count(device_index)
         if block_num > cu_count:
             raise ValueError(
@@ -299,7 +316,7 @@ class FusedA2AIntraNodeOp:
                 for _ in range(2)
             )
             self._dequant_launch = make_fused_a2a_dequant_jit(
-                numel=numel, codec=self.codecs
+                numel=numel, codec=self.codecs, fp8_fnuz=self.fp8_fnuz
             )
         self.xdb_mem = mori_shmem_create_tensor((world_size,), torch.int64)
         # Consumer-drain readiness is separate from producer-complete flags.
@@ -355,6 +372,7 @@ class FusedA2AIntraNodeOp:
                 "hadamard": self.hadamard and i < 2,
                 "v4_output": _role_format(self.return_packed, i),
                 "q_multiplier": q_multiplier,
+                "fp8_fnuz": self.fp8_fnuz,
             }
             for i in range(role_count)
         )

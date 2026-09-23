@@ -113,7 +113,7 @@ def _transport_bytes(numel, codec):
     return numel * {"mxfp4": 4, "mxfp6": 6}.get(codec, 8) // 8
 
 
-def _transport_scale(amax, codec):
+def _transport_scale(amax, codec, fp8_fnuz):
     if codec == "int8":
         return _int8_e8m0_scale(amax)
     if codec == "mxfp6":
@@ -124,7 +124,11 @@ def _transport_scale(amax, codec):
         emit_mx_e8m0_scale(
             amax.ir_value(),
             mode=MxScaleRoundModeInt.RoundUp,
-            dtype=(MxDtypeInt.FP4_E2M1 if codec == "mxfp4" else MxDtypeInt.FP8_E4M3),
+            dtype=(
+                MxDtypeInt.FP4_E2M1
+                if codec == "mxfp4"
+                else (MxDtypeInt.FP8_E4M3_FNUZ if fp8_fnuz else MxDtypeInt.FP8_E4M3)
+            ),
         )
     )
 
@@ -146,10 +150,12 @@ def _pack_transport_pair(first, second, codec):
     return fx.Int32(word).to(fx.Int16)
 
 
-def _v4_fp8_scale(amax):
+def _v4_fp8_scale(amax, fp8_fnuz):
     # Match rotate_activation_mxfp8_quant, not native transport's RoundUp.
     exponent = ((amax.bitcast(fx.Int32) + 0x00200000) & 0x7F800000) >> 23
-    scale = (exponent > 8).select(exponent - 8, fx.Int32(0))
+    scale = (exponent > (7 if fp8_fnuz else 8)).select(
+        exponent - (7 if fp8_fnuz else 8), fx.Int32(0)
+    )
     return (exponent == 255).select(fx.Int32(254), scale)
 
 
@@ -340,6 +346,7 @@ def make_fused_a2a_kernel(
     v4_output="",
     q_multiplier=1.0,
     v4_amax=False,
+    fp8_fnuz=False,
 ):
     heads_local = heads // npes
     seq_full = seq_len * npes
@@ -496,9 +503,9 @@ def make_fused_a2a_kernel(
                             _v4_fp6_scale(amax)
                             if mode and codec == "mxfp6"
                             else (
-                                _v4_fp8_scale(amax)
+                                _v4_fp8_scale(amax, fp8_fnuz)
                                 if mode and codec == "mxfp8"
-                                else _transport_scale(amax, codec)
+                                else _transport_scale(amax, codec, fp8_fnuz)
                             )
                         )
                         reciprocal = ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
@@ -617,7 +624,9 @@ def make_fused_a2a_kernel(
             scale = fx.Float32(1.0)
             if const_expr(not v4_amax):
                 maximum = reduce_partial_amax(local_scales, dest_pe)
-                scale = maximum / fx.Float32(127.0 if codec == "int8" else 448.0)
+                scale = maximum / fx.Float32(
+                    127.0 if codec == "int8" else (240.0 if fp8_fnuz else 448.0)
+                )
                 scale = (scale > 0.0).select(scale, fx.Float32(1.0))
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
                     buf_copy_store(local_scales, 0, scale, fx.Float32)
@@ -747,7 +756,7 @@ def make_fused_a2a_kernel(
                 )
             else:
                 maximum = reduce_partial_amax(local_scales, dest_pe)
-                scale = maximum / fx.Float32(448.0)
+                scale = maximum / fx.Float32(240.0 if fp8_fnuz else 448.0)
                 scale = (scale > 0.0).select(scale, fx.Float32(1.0))
                 reciprocal = fx.Float32(1.0) / scale
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
@@ -970,6 +979,7 @@ def make_fused_a2a_jit(
     v4_output="",
     q_multiplier=1.0,
     v4_amax=False,
+    fp8_fnuz=False,
 ):
     kernel = make_fused_a2a_kernel(
         rank=rank,
@@ -985,6 +995,7 @@ def make_fused_a2a_jit(
         v4_output=v4_output,
         q_multiplier=q_multiplier,
         v4_amax=v4_amax,
+        fp8_fnuz=fp8_fnuz,
     )
     key = (
         rank,
@@ -1000,6 +1011,7 @@ def make_fused_a2a_jit(
         v4_output,
         q_multiplier,
         v4_amax,
+        fp8_fnuz,
         _JIT_CACHE_TAG,
     )
 
@@ -1032,11 +1044,11 @@ def make_fused_a2a_jit(
     return launch
 
 
-def make_fused_a2a_dequant_jit(*, numel, codec="e4m3"):
+def make_fused_a2a_dequant_jit(*, numel, codec="e4m3", fp8_fnuz=False):
     block_threads = 256
     vec = 8
     codecs = (codec,) * 3 if isinstance(codec, str) else codec
-    key = (numel, codecs, _JIT_CACHE_TAG)
+    key = (numel, codecs, fp8_fnuz, _JIT_CACHE_TAG)
 
     @flyc.jit
     def dequant_one(
