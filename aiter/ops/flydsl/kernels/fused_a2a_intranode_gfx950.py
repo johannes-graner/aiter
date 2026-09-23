@@ -948,6 +948,8 @@ def make_fused_a2a_kernel(
                 hadamard,
                 v4_output,
             )
+        # Snapshot before arrival so block 0 cannot advance a late block's epoch.
+        xdb_cur_flag = buffer_load(rsrc_xdb_flag, 0, vec_width=1, dtype=T.i64)
         fx.rocdl.s_waitcnt(vmcnt=0)
 
         # All blocks must be resident: this is a grid-wide software barrier.
@@ -955,7 +957,6 @@ def make_fused_a2a_kernel(
         if tid == 0:
             atomic_add_global_at(addr_grid_barrier, 1)
 
-        xdb_cur_flag = buffer_load(rsrc_xdb_flag, 0, vec_width=1, dtype=T.i64)
         if grid_thread_id < npes:
             mori_shmem.int32_wait_until_equals(addr_grid_barrier, block_num)
             fence_system_acquire()
