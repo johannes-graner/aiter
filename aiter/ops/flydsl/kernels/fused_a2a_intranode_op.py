@@ -16,7 +16,6 @@ from flydsl.expr.typing import Stream
 from mori.shmem import mori_shmem_create_tensor
 
 from .fused_a2a_intranode_kernel import (
-    _TRANSPORT_CHUNK_BYTES,
     _transport_bytes,
     make_fused_a2a_dequant_jit,
     make_fused_a2a_jit,
@@ -49,9 +48,9 @@ class FusedA2AIntraNodeOp:
 
     Submit Q/K/V as three ordered per-role launches.
     Set quant to one codec for uniform Q/K/V quantization or a (Q/K, V) codec pair.
-    hadamard=True applies normalized Walsh-Hadamard to Q/K before quantization
-    (after norm/RoPE when fused). V is unchanged; the default is enabled for V4
-    output and disabled otherwise. Ignored without quantization. Consumers use
+    hadamard=True applies normalized Walsh-Hadamard to already-preprocessed Q/K
+    before quantization. V is unchanged; the default is enabled for V4 output
+    and disabled otherwise. Ignored without quantization. Consumers use
     rotated Q/K without an inverse.
     Raw mxfp4 payloads contain two E2M1 values per byte, low nibble first.
     Raw mxfp6 payloads contain contiguous E2M3 six-bit codes, least-significant
@@ -112,9 +111,9 @@ class FusedA2AIntraNodeOp:
             raise ValueError(
                 f"packed V supports only e4m3 and mxfp4, got {self.codecs[2]!r}"
             )
-        # Single Hadamard gate for Q/K (V is never transformed). Default preserves the old
-        # env behavior: on in V4 mode, off otherwise. The amax and quantize passes read this
-        # same value, so the untransformed-amax/transformed-quant landmine is unrepresentable.
+        # Single Hadamard gate for Q/K (V is never transformed). Default is on for packed
+        # output and off otherwise. The amax and quantize passes read this same value, so the
+        # untransformed-amax/transformed-quant landmine is unrepresentable.
         if hadamard is None:
             hadamard = self.return_packed
         self.hadamard = self.quant and hadamard
@@ -164,12 +163,6 @@ class FusedA2AIntraNodeOp:
         if numel % world_size != 0:
             raise ValueError("input numel must divide evenly across ranks")
         payload_dtype = torch.uint8 if self.quant else dtype
-        element_size = torch.tensor([], dtype=payload_dtype).element_size()
-        row_nbytes = shape[-1] * element_size
-        if row_nbytes % _TRANSPORT_CHUNK_BYTES != 0:
-            raise ValueError(
-                f"head row must be {_TRANSPORT_CHUNK_BYTES}-byte aligned, got {row_nbytes}"
-            )
 
         self.rank = rank
         self.world_size = world_size
@@ -182,18 +175,15 @@ class FusedA2AIntraNodeOp:
                 * ((shape[1] * world_size + 127) // 128)
                 * (
                     17408
-                    if _role_format(self.return_packed, role) == "k"
-                    and codec == "mxfp6"
+                    if self.return_packed and role == 1 and codec == "mxfp6"
                     else 8192
                 )
                 + (
                     256
-                    if _role_format(self.return_packed, role) == "k"
-                    and codec == "mxfp6"
-                    else 64 if _role_format(self.return_packed, role) == "v" else 0
+                    if self.return_packed and role == 1 and codec == "mxfp6"
+                    else 64 if self.return_packed and role == 2 else 0
                 )
-                if _role_format(self.return_packed, role) in ("k", "v")
-                and codec in ("mxfp4", "mxfp6")
+                if self.return_packed and role in (1, 2) and codec in ("mxfp4", "mxfp6")
                 else (_transport_bytes(numel, codec) if self.quant else numel)
             )
             for role, codec in enumerate(self.codecs)
@@ -206,11 +196,8 @@ class FusedA2AIntraNodeOp:
             for _ in range(2)
         )
         self.v4_per_tensor = tuple(
-            (_role_format(self.return_packed, role) == "v" and codec == "e4m3")
-            or (
-                _role_format(self.return_packed, role) in ("q", "k")
-                and codec in ("int8", "e4m3")
-            )
+            (self.return_packed and role == 2 and codec == "e4m3")
+            or (self.return_packed and role in (0, 1) and codec in ("int8", "e4m3"))
             for role, codec in enumerate(self.codecs)
         )
         if any(self.v4_per_tensor) and block_num * 4 % world_size:
@@ -229,9 +216,15 @@ class FusedA2AIntraNodeOp:
                                 (shape[2] // world_size)
                                 * ((shape[1] * world_size + 127) // 128)
                                 * 512
-                                if mode == "v"
+                                if self.return_packed and role == 2
                                 else numel // 32
-                                + (64 if mode == "k" and codec == "mxfp6" else 0)
+                                + (
+                                    64
+                                    if self.return_packed
+                                    and role == 1
+                                    and codec == "mxfp6"
+                                    else 0
+                                )
                             )
                         ),
                     ),
@@ -240,7 +233,6 @@ class FusedA2AIntraNodeOp:
                 for role, (codec, per_tensor) in enumerate(
                     zip(self.codecs, self.v4_per_tensor)
                 )
-                for mode in (_role_format(self.return_packed, role),)
             )
             for _ in range(2)
         )
@@ -265,7 +257,7 @@ class FusedA2AIntraNodeOp:
                 for _ in range(2)
             )
             self._dequant_launch = make_fused_a2a_dequant_jit(
-                numel=numel, return_packed=self.return_packed, codec=self.codecs
+                numel=numel, codec=self.codecs
             )
         self.xdb_mem = mori_shmem_create_tensor((world_size,), torch.int64)
         # Consumer-drain readiness is separate from producer-complete flags.
@@ -277,7 +269,7 @@ class FusedA2AIntraNodeOp:
         self.reuse_flags = torch.ones(2, dtype=torch.int64, device=self.output.device)
         for scales in self.scales_sets:
             for role, (scale, codec) in enumerate(zip(scales, self.codecs)):
-                if _role_format(self.return_packed, role) == "k" and codec == "mxfp6":
+                if self.return_packed and role == 1 and codec == "mxfp6":
                     scale.zero_()
         for outputs in self.outputs_sets:
             for output in outputs:
@@ -324,8 +316,7 @@ class FusedA2AIntraNodeOp:
                 block_num=block_num,
                 warp_num_per_block=(
                     4
-                    if _role_format(self.return_packed, i) == "v"
-                    or self.v4_per_tensor[i]
+                    if (self.return_packed and i == 2) or self.v4_per_tensor[i]
                     else warp_num_per_block
                 ),
                 quant=self.quant,
@@ -333,8 +324,6 @@ class FusedA2AIntraNodeOp:
                 hadamard=self.hadamard and i < 2,
                 v4_output=_role_format(self.return_packed, i),
                 q_multiplier=q_multiplier,
-                element_size=element_size,
-                return_packed=self.return_packed,
             )
             for i in range(role_count)
         )
@@ -353,8 +342,6 @@ class FusedA2AIntraNodeOp:
                     hadamard=self.hadamard and i < 2,
                     v4_output=_role_format(self.return_packed, i),
                     v4_amax=True,
-                    element_size=element_size,
-                    return_packed=self.return_packed,
                 )
                 if self.v4_per_tensor[i]
                 else None
@@ -408,7 +395,7 @@ class FusedA2AIntraNodeOp:
             stream,
         )
         # Each per-role launch retains its complete receive-acquire handshake.
-        self._submit_split_launch(role, args)
+        self._submit_role_launch(role, args)
         self._next_role = (role + 1) % 3
         if role == 2:
             if self.return_packed:
@@ -437,7 +424,7 @@ class FusedA2AIntraNodeOp:
             return self.outputs_sets[parity]
         return None
 
-    def _submit_split_launch(self, i, args):
+    def _submit_role_launch(self, i, args):
         if self._amax_launches[i] is not None:
             if self._amax_compiled[i] is None:
                 self._amax_compiled[i] = flyc.compile(

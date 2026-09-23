@@ -334,15 +334,7 @@ def make_fused_a2a_kernel(
     v4_output="",
     q_multiplier=1.0,
     v4_amax=False,
-    element_size=2,
 ):
-    row_nbytes = head_dim * element_size
-    if row_nbytes % _TRANSPORT_CHUNK_BYTES != 0:
-        raise ValueError(
-            f"head row must be {_TRANSPORT_CHUNK_BYTES}-byte aligned, got {row_nbytes}"
-        )
-
-    codecs = (codec,) * 3
     formats = (v4_output,) * 3
     heads_local = heads // npes
     seq_full = seq_len * npes
@@ -374,7 +366,9 @@ def make_fused_a2a_kernel(
     hd = heads * head_dim
     tile = block_threads * vec
     if hd % tile != 0 or tile % head_dim != 0:
-        raise ValueError(f"unsupported Q/K norm tiling for H={heads}, D={head_dim}")
+        raise ValueError(
+            f"unsupported per-tensor Q/K tiling for H={heads}, D={head_dim}"
+        )
     n_tiles = hd // tile
     shared_storage = fx.struct(
         type(
@@ -395,15 +389,9 @@ def make_fused_a2a_kernel(
 
     @flyc.jit
     def push_body(
-        addr_input_q: fx.Int64,
-        addr_input_k: fx.Int64,
-        addr_input_v: fx.Int64,
-        addr_p2p_output_q: fx.Int64,
-        addr_p2p_output_k: fx.Int64,
-        addr_p2p_output_v: fx.Int64,
-        addr_p2p_scale_q: fx.Int64,
-        addr_p2p_scale_k: fx.Int64,
-        addr_p2p_scale_v: fx.Int64,
+        addr_input: fx.Int64,
+        addr_p2p_output: fx.Int64,
+        addr_p2p_scale: fx.Int64,
         addr_xdb_mem: fx.Int64,
         addr_p2p_xdb_mem: fx.Int64,
         addr_xdb_flag: fx.Int64,
@@ -417,7 +405,7 @@ def make_fused_a2a_kernel(
         global_warp_num = block_num * warp_num_per_block
         grid_thread_id = bid * (warp_num_per_block * 64) + tid
 
-        rsrc_p2p_output_q = create_buffer_resource_from_addr(addr_p2p_output_q)
+        rsrc_p2p_output_q = create_buffer_resource_from_addr(addr_p2p_output)
         rsrc_p2p_xdb = create_buffer_resource_from_addr(addr_p2p_xdb_mem)
         rsrc_xdb_flag = create_buffer_resource_from_addr(addr_xdb_flag)
         rsrc_grid_barrier = create_buffer_resource_from_addr(addr_grid_barrier)
@@ -429,7 +417,7 @@ def make_fused_a2a_kernel(
             fx.memref_store(peer_base_q, p2p_bases_q, lane)
         fx.barrier()
 
-        rsrc_input_q = create_buffer_resource_from_addr(addr_input_q)
+        rsrc_input_q = create_buffer_resource_from_addr(addr_input)
 
         def transport(
             input_rsrc, p2p_bases, addr_p2p_scale, codec, rotate=False, mode=""
@@ -600,7 +588,7 @@ def make_fused_a2a_kernel(
             dest_pe = global_warp_id % npes
             peer_warp = global_warp_id // npes
             peer_warps = global_warp_num // npes
-            scale_table = create_buffer_resource_from_addr(addr_p2p_scale_q)
+            scale_table = create_buffer_resource_from_addr(addr_p2p_scale)
             local_scale_base = buffer_load(scale_table, rank, vec_width=1, dtype=T.i64)
             local_scales = create_buffer_resource_from_addr(local_scale_base)
             scale = fx.Float32(1.0)
@@ -619,7 +607,7 @@ def make_fused_a2a_kernel(
                 maximum = fx.Float32(result)
                 for shift in (32, 16, 8, 4, 2, 1):
                     maximum = maximum.maximumf(maximum.shuffle_xor(shift, 64))
-                scale = maximum / fx.Float32(127.0 if codecs[0] == "int8" else 448.0)
+                scale = maximum / fx.Float32(127.0 if codec == "int8" else 448.0)
                 scale = (scale > 0.0).select(scale, fx.Float32(1.0))
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
                     buffer_store(scale, local_scales, 0)
@@ -649,7 +637,7 @@ def make_fused_a2a_kernel(
                 current = state[0]
                 for tile_idx in range_constexpr(n_tiles):
                     values = tiles[tile_idx]
-                    if const_expr(codecs[0] == "e4m3" and hadamard):
+                    if const_expr(codec == "e4m3" and hadamard):
                         # quantize_fp8_rotated materializes BF16 after normalized WHT;
                         # neither per-tensor recipe folds the MX Q multiplier.
                         values = (
@@ -670,7 +658,7 @@ def make_fused_a2a_kernel(
                                 _pack_int8_pair(
                                     values[2 * i] / scale, values[2 * i + 1] / scale
                                 )
-                                if codecs[0] == "int8"
+                                if codec == "int8"
                                 else _pack_transport_pair(
                                     values[2 * i] * (fx.Float32(1.0) / scale),
                                     values[2 * i + 1] * (fx.Float32(1.0) / scale),
@@ -685,7 +673,7 @@ def make_fused_a2a_kernel(
                                 + head % heads_local
                             ) * 16 + lane % 16
                             buffer_store(
-                                _pack_transport_words(pairs, codecs[0]),
+                                _pack_transport_words(pairs, codec),
                                 output,
                                 destination * 2,
                             )
@@ -710,7 +698,7 @@ def make_fused_a2a_kernel(
             peer_warp = global_warp_id // npes
             peer_warps = global_warp_num // npes
             peer_chunks = total_chunks // npes
-            scale_table = create_buffer_resource_from_addr(addr_p2p_scale_q)
+            scale_table = create_buffer_resource_from_addr(addr_p2p_scale)
             local_scale_base = buffer_load(scale_table, rank, vec_width=1, dtype=T.i64)
             local_scales = create_buffer_resource_from_addr(local_scale_base)
             if const_expr(v4_amax):
@@ -800,7 +788,7 @@ def make_fused_a2a_kernel(
             first_tile = rank * seq_len // 128
             rank_tiles = ((rank + 1) * seq_len + 127) // 128 - first_tile
             scratch = shared.v_amax.view(fx.make_layout(512, 1))
-            scale_table = create_buffer_resource_from_addr(addr_p2p_scale_q)
+            scale_table = create_buffer_resource_from_addr(addr_p2p_scale)
             channel_chunk = tid % 16
             token_lane = tid // 16
             for work in range(bid, fx.Int32(heads * rank_tiles), fx.Int32(block_num)):
@@ -930,9 +918,9 @@ def make_fused_a2a_kernel(
                         # All waves finish reading the reduction before its next use.
                         fx.barrier()
 
-        if const_expr(formats[0] in ("q", "k") and codecs[0] in ("int8", "e4m3")):
+        if const_expr(formats[0] in ("q", "k") and codec in ("int8", "e4m3")):
             transport_v4_per_tensor_qk()
-        elif const_expr(formats[0] == "v" and codecs[0] == "e4m3"):
+        elif const_expr(formats[0] == "v" and codec == "e4m3"):
             transport_v4_fp8_v()
         elif const_expr(formats[0] == "v"):
             transport_v4_v()
@@ -940,8 +928,8 @@ def make_fused_a2a_kernel(
             transport(
                 rsrc_input_q,
                 p2p_bases_q,
-                addr_p2p_scale_q,
-                codecs[0],
+                addr_p2p_scale,
+                codec,
                 hadamard,
                 formats[0],
             )
@@ -985,13 +973,7 @@ def make_fused_a2a_kernel(
         # The per-role launch retains the complete receive-acquire handshake.
         push_body(
             addr_input,
-            addr_input,
-            addr_input,
             addr_p2p_output,
-            addr_p2p_output,
-            addr_p2p_output,
-            addr_p2p_scale,
-            addr_p2p_scale,
             addr_p2p_scale,
             addr_xdb_mem,
             addr_p2p_xdb_mem,
@@ -1017,8 +999,6 @@ def make_fused_a2a_jit(
     v4_output="",
     q_multiplier=1.0,
     v4_amax=False,
-    element_size=2,
-    return_packed=False,
 ):
     kernel = make_fused_a2a_kernel(
         rank=rank,
@@ -1034,7 +1014,6 @@ def make_fused_a2a_jit(
         v4_output=v4_output,
         q_multiplier=q_multiplier,
         v4_amax=v4_amax,
-        element_size=element_size,
     )
     key = (
         rank,
@@ -1050,8 +1029,6 @@ def make_fused_a2a_jit(
         v4_output,
         q_multiplier,
         v4_amax,
-        element_size,
-        return_packed,
         _JIT_SCHEMA_VERSION,
     )
 
@@ -1084,11 +1061,11 @@ def make_fused_a2a_jit(
     return launch
 
 
-def make_fused_a2a_dequant_jit(*, numel, return_packed=False, codec="e4m3"):
+def make_fused_a2a_dequant_jit(*, numel, codec="e4m3"):
     block_threads = 256
     vec = 8
     codecs = (codec,) * 3 if isinstance(codec, str) else codec
-    key = (numel, return_packed, codecs, _JIT_SCHEMA_VERSION)
+    key = (numel, codecs, _JIT_SCHEMA_VERSION)
 
     @flyc.jit
     def dequant_one(
