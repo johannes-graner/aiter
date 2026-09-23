@@ -74,11 +74,11 @@ def _all_to_all(tensor, rank, world_size):
     return _from_ranks(gathered, rank, world_size)
 
 
-def _native_reference(codec, value):
+def _native_reference(codec, value, fp8_dtype, fp8_max):
     if codec == "int8":
         return _mx_int8_reference(value)
     if codec == "e4m3":
-        return _mx_fp8_reference(value)
+        return _mx_fp8_reference(value, fp8_dtype, fp8_max)
     if codec == "mxfp4":
         return _mx_fp4_reference(value)
     if codec == "mxfp6":
@@ -86,16 +86,14 @@ def _native_reference(codec, value):
     raise AssertionError(f"unknown codec {codec}")
 
 
-def _mx_fp8_reference(values):
+def _mx_fp8_reference(values, fp8_dtype, fp8_max):
     blocks = values.float().reshape(*values.shape[:-1], -1, 32)
     amax = blocks.abs().amax(dim=-1)
-    inv_max = torch.tensor(0x3B124925, dtype=torch.int32, device=values.device).view(
-        torch.float32
-    )
+    inv_max = torch.tensor(1.0 / fp8_max, dtype=torch.float32, device=values.device)
     bits = (amax * inv_max).view(torch.int32)
     exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).int()
     reciprocal = ((254 - exponent.clamp(0, 255)) << 23).view(torch.float32)
-    payload = (blocks * reciprocal.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    payload = (blocks * reciprocal.unsqueeze(-1)).to(fp8_dtype)
     return payload.view(torch.uint8).reshape_as(values), exponent.to(torch.uint8)
 
 
@@ -161,7 +159,7 @@ def _mx_fp6_reference(values):
     ), exponent.to(torch.uint8)
 
 
-def _dequantize(payload, scales, codec):
+def _dequantize(payload, scales, codec, fp8_dtype):
     if codec == "mxfp6":
         triplets = payload.reshape(-1, 3).int()
         words = triplets[:, 0] | (triplets[:, 1] << 8) | (triplets[:, 2] << 16)
@@ -177,9 +175,7 @@ def _dequantize(payload, scales, codec):
         )
         values = levels[nibbles & 7] * torch.where(nibbles & 8 != 0, -1.0, 1.0)
     else:
-        values = payload.view(
-            torch.int8 if codec == "int8" else torch.float8_e4m3fn
-        ).float()
+        values = payload.view(torch.int8 if codec == "int8" else fp8_dtype).float()
     values = values.reshape(*scales.shape, 32)
     return (values * torch.exp2(scales.float() - 127).unsqueeze(-1)).flatten(-2)
 
@@ -195,7 +191,7 @@ def _check_bf16(rank, world_size, device, FusedA2AIntraNodeOp):
     return 3
 
 
-def _check_native(rank, world_size, device, FusedA2AIntraNodeOp):
+def _check_native(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max):
     inputs = tuple(_input(rank + 31 * role, 8, 17, device) for role in range(3))
     checks = 0
     for name, pair in _NATIVE_CASES:
@@ -204,7 +200,7 @@ def _check_native(rank, world_size, device, FusedA2AIntraNodeOp):
         )
         expected = []
         for value, codec in zip(inputs, codecs, strict=True):
-            payload, scales = _native_reference(codec, value)
+            payload, scales = _native_reference(codec, value, fp8_dtype, fp8_max)
             expected.append(
                 (
                     _all_to_all(payload, rank, world_size),
@@ -229,7 +225,9 @@ def _check_native(rank, world_size, device, FusedA2AIntraNodeOp):
             _assert_equal(actual_scales, scales, f"{name} {'QKV'[role]} scales")
             _assert_equal(
                 got.view(-1),
-                _dequantize(payload, scales, codec).to(torch.bfloat16).reshape(-1),
+                _dequantize(payload, scales, codec, fp8_dtype)
+                .to(torch.bfloat16)
+                .reshape(-1),
                 f"{name} {'QKV'[role]} dequantized bf16",
             )
             checks += 3
@@ -424,7 +422,7 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
     return checks
 
 
-def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp):
+def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype):
     from aiter.ops.triton.quant.sage_attention_quant_wrappers import (
         create_hadamard_matrix,
     )
@@ -458,11 +456,14 @@ def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp):
     ]
     for role, expected in enumerate(rotated):
         payload, scales = _mx_fp4_reference(expected.permute(0, 2, 1, 3).contiguous())
-        expected_values = _dequantize(payload, scales, "mxfp4").to(torch.bfloat16)
+        expected_values = _dequantize(payload, scales, "mxfp4", fp8_dtype).to(
+            torch.bfloat16
+        )
         actual_values = _dequantize(
             on.outputs_sets[0][role].view_as(payload),
             on.scales_sets[0][role].view_as(scales),
             "mxfp4",
+            fp8_dtype,
         ).to(torch.bfloat16)
         # FP32 rotation order can differ between butterfly and matmul accumulation.
         mismatch_fraction = (actual_values != expected_values).float().mean().item()
@@ -475,7 +476,7 @@ def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp):
     return 5
 
 
-def _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp):
+def _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max):
     op = FusedA2AIntraNodeOp(
         rank=rank,
         world_size=world_size,
@@ -489,7 +490,7 @@ def _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp):
         inputs = tuple(
             _input(rank + 97 * role, 8, 17, device, salt=call) for role in range(3)
         )
-        payload, scales = _mx_fp8_reference(inputs[0])
+        payload, scales = _mx_fp8_reference(inputs[0], fp8_dtype, fp8_max)
         payloads = [torch.empty_like(payload) for _ in range(world_size)]
         scale_rows = [torch.empty_like(scales) for _ in range(world_size)]
         dist.all_gather(payloads, payload)
@@ -501,7 +502,9 @@ def _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp):
             result[0].view(1, 8 // world_size, 17 * world_size, 128).clone()
         )
         expected_values.append(
-            _dequantize(expected_payload, expected_scales, "e4m3").to(torch.bfloat16)
+            _dequantize(expected_payload, expected_scales, "e4m3", fp8_dtype).to(
+                torch.bfloat16
+            )
         )
     torch.cuda.synchronize()
     for call, (actual, expected) in enumerate(
@@ -511,7 +514,7 @@ def _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp):
     return len(consumers)
 
 
-def _check_wan_2_2(rank, world_size, device, FusedA2AIntraNodeOp):
+def _check_wan_2_2(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max):
     inputs = tuple(_input(rank + 131 * role, 40, 9419, device) for role in range(3))
     checks = 0
     bf16 = FusedA2AIntraNodeOp(rank=rank, world_size=world_size, shape=inputs[0].shape)
@@ -536,20 +539,24 @@ def _check_wan_2_2(rank, world_size, device, FusedA2AIntraNodeOp):
     for role, (codec, value, got) in enumerate(
         zip(("mxfp4", "mxfp4", "e4m3"), inputs, actual, strict=True)
     ):
-        payload, scales = _native_reference(codec, value)
+        payload, scales = _native_reference(codec, value, fp8_dtype, fp8_max)
         payload, scales = _all_to_all(payload, rank, world_size), _all_to_all(
             scales, rank, world_size
         )
         _assert_equal(
             got.view(-1),
-            _dequantize(payload, scales, codec).to(torch.bfloat16).reshape(-1),
+            _dequantize(payload, scales, codec, fp8_dtype)
+            .to(torch.bfloat16)
+            .reshape(-1),
             f"wan_2_2 quant {'QKV'[role]}",
         )
         checks += 1
     return checks
 
 
-def _run_rank(rank, world_size, port, run_full, run_tail):
+def _run_rank(
+    rank, world_size, port, run_full, run_tail, fp8_dtype, fp8_max, packed_cases
+):
     os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "12G")
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -571,13 +578,21 @@ def _run_rank(rank, world_size, port, run_full, run_tail):
         checks = 0
         if run_full:
             checks += _check_bf16(rank, world_size, device, FusedA2AIntraNodeOp)
-            checks += _check_native(rank, world_size, device, FusedA2AIntraNodeOp)
-            checks += _check_packed(
-                rank, world_size, device, FusedA2AIntraNodeOp, 32, _PACKED_CASES
+            checks += _check_native(
+                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max
             )
-            checks += _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp)
-            checks += _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp)
-            checks += _check_wan_2_2(rank, world_size, device, FusedA2AIntraNodeOp)
+            checks += _check_packed(
+                rank, world_size, device, FusedA2AIntraNodeOp, 32, packed_cases
+            )
+            checks += _check_hadamard(
+                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype
+            )
+            checks += _check_reuse(
+                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max
+            )
+            checks += _check_wan_2_2(
+                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max
+            )
         if run_tail:
             checks += _check_packed(
                 rank,
@@ -595,7 +610,7 @@ def _run_rank(rank, world_size, port, run_full, run_tail):
             dist.destroy_process_group()
 
 
-def _run_world(world_size, run_full, run_tail):
+def _run_world(world_size, run_full, run_tail, fp8_dtype, fp8_max, packed_cases):
     visible = torch.cuda.device_count()
     if visible < world_size:
         print(f"SKIP: requires {world_size} visible GPUs, found {visible}", flush=True)
@@ -605,7 +620,16 @@ def _run_world(world_size, run_full, run_tail):
         counts = pool.starmap(
             _run_rank,
             [
-                (rank, world_size, port, run_full, run_tail)
+                (
+                    rank,
+                    world_size,
+                    port,
+                    run_full,
+                    run_tail,
+                    fp8_dtype,
+                    fp8_max,
+                    packed_cases,
+                )
                 for rank in range(world_size)
             ],
         )
@@ -629,13 +653,24 @@ def main():
         print("SKIP: requires ROCm GPUs", flush=True)
         return 0
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    if arch != "gfx950":
-        print(f"SKIP: requires gfx950, attached GPU is {arch}", flush=True)
+    if arch not in {"gfx942", "gfx950"}:
+        print(f"SKIP: requires gfx942 or gfx950, attached GPU is {arch}", flush=True)
         return 0
+    fp8_dtype, fp8_max = (
+        (torch.float8_e4m3fnuz, 240.0)
+        if arch == "gfx942"
+        else (torch.float8_e4m3fn, 448.0)
+    )
+    packed_cases = _PACKED_CASES[:2] if arch == "gfx942" else _PACKED_CASES
     checks = 0
     for world_size in args.world_sizes:
         checks += _run_world(
-            world_size, run_full=world_size == 8, run_tail=world_size == 2
+            world_size,
+            run_full=world_size == 8,
+            run_tail=world_size == 2 and arch == "gfx950",
+            fp8_dtype=fp8_dtype,
+            fp8_max=fp8_max,
+            packed_cases=packed_cases,
         )
     print(f"completed checks={checks} failures=0", flush=True)
     return 0
