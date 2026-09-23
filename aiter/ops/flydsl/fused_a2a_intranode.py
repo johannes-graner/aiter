@@ -14,6 +14,8 @@ import torch
 from flydsl.expr.typing import Stream
 from mori.shmem import mori_shmem_create_tensor
 
+from aiter.ops.mha_v4 import AttentionPack
+
 from .kernels.fused_a2a_intranode_kernel import (
     _transport_bytes,
     make_fused_a2a_dequant_jit,
@@ -65,6 +67,8 @@ class FusedA2AIntraNodeOp:
     descale per destination tensor. hadamard=True applies normalized Walsh-Hadamard
     to Q/K before quantization;
     V is unchanged. The default is enabled for packed output and disabled otherwise.
+    v_pack=AttentionPack.V_FOR_FP6_P selects FP6-P ordering for packed MXFP4 V
+    and requires seq_local divisible by 64; DEFAULT retains the standard ordering.
     Packed INT8 does not apply Hadamard rotation. MX Q folds softmax_scale * log2(e).
     All ranks must use the same mode and serialize calls on one stream.
     Consumers must finish on that stream before the next call reusing their
@@ -81,6 +85,7 @@ class FusedA2AIntraNodeOp:
         warp_num_per_block=_DEFAULT_WARP_NUM_PER_BLOCK,
         quant: str | tuple[str, str] | None = None,
         return_packed=False,
+        v_pack: AttentionPack = AttentionPack.DEFAULT,
         softmax_scale=None,
         hadamard=None,
     ):
@@ -104,6 +109,11 @@ class FusedA2AIntraNodeOp:
         else:
             self.codecs = ("e4m3",) * 3
         self.return_packed = return_packed
+        self.v_pack = AttentionPack(v_pack)
+        if self.v_pack == AttentionPack.V_FOR_FP6_P and (
+            not self.return_packed or self.codecs[2] != "mxfp4"
+        ):
+            raise ValueError("V_FOR_FP6_P requires packed output with MXFP4 V")
         device_index = torch.cuda.current_device()
         self.device = torch.device("cuda", device_index)
         arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
@@ -155,6 +165,8 @@ class FusedA2AIntraNodeOp:
             raise ValueError(f"expected input shape [1, S, H, 128], got {tuple(shape)}")
         if any(dim <= 0 for dim in shape):
             raise ValueError("input dimensions must be nonzero")
+        if self.v_pack == AttentionPack.V_FOR_FP6_P and shape[1] % 64 != 0:
+            raise ValueError("V_FOR_FP6_P requires seq_local divisible by 64")
         if self.return_packed and shape[1] % 32 != 0:
             raise ValueError("V4 V output requires seq_local divisible by 32")
         if shape[2] % world_size != 0:
@@ -420,6 +432,7 @@ class FusedA2AIntraNodeOp:
                 "codec": self.codecs[i],
                 "hadamard": self.hadamard and i < 2,
                 "v4_output": _role_format(self.return_packed, i),
+                **({"v_pack": self.v_pack} if i == 2 else {}),
                 "q_multiplier": q_multiplier,
                 "fp8_fnuz": self.fp8_fnuz,
             }

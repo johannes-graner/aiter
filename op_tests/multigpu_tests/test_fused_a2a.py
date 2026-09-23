@@ -10,9 +10,20 @@ import math
 import os
 import socket
 from multiprocessing import freeze_support, get_context
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
+
+from aiter.ops.mha_v4 import AttentionPack
+
+
+class _PackedCase(NamedTuple):
+    name: str
+    qk_codec: str
+    v_codec: str
+    v_pack: AttentionPack = AttentionPack.DEFAULT
+
 
 _NATIVE_CASES = (
     ("int8", "int8"),
@@ -21,10 +32,10 @@ _NATIVE_CASES = (
     ("mxfp6-mxfp4", ("mxfp6", "mxfp4")),
 )
 _PACKED_CASES = (
-    ("int8-e4m3", "int8", "e4m3"),
-    ("e4m3-e4m3", "e4m3", "e4m3"),
-    ("mxfp4-mxfp4", "mxfp4", "mxfp4"),
-    ("mxfp6-mxfp4", "mxfp6", "mxfp4"),
+    _PackedCase("int8-e4m3", "int8", "e4m3"),
+    _PackedCase("e4m3-e4m3", "e4m3", "e4m3"),
+    _PackedCase("mxfp4-mxfp4", "mxfp4", "mxfp4"),
+    _PackedCase("mxfp6-mxfp4", "mxfp6", "mxfp4"),
 )
 
 
@@ -322,6 +333,7 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
         quantize_mxfp6_q,
         quantize_v_mxfp4,
     )
+    from aiter.ops.mha_v4_quant import quantize_v_mxfp4_fp6_p
 
     inputs = tuple(_input(rank + 47 * role, 8, sequence, device) for role in range(3))
     softmax_scale = 0.125
@@ -336,19 +348,22 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
         "mxfp6": (quantize_mxfp6_q, quantize_mxfp6_k, None),
     }
     checks = 0
-    for name, qk_codec, v_codec in cases:
+    for name, qk_codec, v_codec, v_pack in cases:
         codecs = (qk_codec, qk_codec, v_codec)
         references = []
         for role, (codec, value) in enumerate(zip(codecs, inputs, strict=True)):
             full = _all_to_all(value, rank, world_size).permute(0, 2, 1, 3).contiguous()
             references.append(
-                _packed_reference(codec, role, full, softmax_scale, packers)
+                quantize_v_mxfp4_fp6_p(full)
+                if role == 2 and v_pack == AttentionPack.V_FOR_FP6_P
+                else _packed_reference(codec, role, full, softmax_scale, packers)
             )
         op = FusedA2AIntraNodeOp(
             rank=rank,
             world_size=world_size,
             shape=inputs[0].shape,
             quant=(qk_codec, v_codec),
+            v_pack=v_pack,
             return_packed=True,
             softmax_scale=softmax_scale,
             hadamard=True,
@@ -656,7 +671,22 @@ def _run_rank(
                 device,
                 FusedA2AIntraNodeOp,
                 32,
-                (("mxfp4-tail", "mxfp4", "mxfp4"),),
+                (_PackedCase("mxfp4-tail", "mxfp4", "mxfp4"),),
+            )
+            checks += _check_packed(
+                rank,
+                world_size,
+                device,
+                FusedA2AIntraNodeOp,
+                64,
+                (
+                    _PackedCase(
+                        "mxfp6-mxfp4-fp6-p",
+                        "mxfp6",
+                        "mxfp4",
+                        AttentionPack.V_FOR_FP6_P,
+                    ),
+                ),
             )
         return checks
     finally:

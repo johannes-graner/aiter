@@ -13,6 +13,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.rocdl import readfirstlane
 from flydsl.expr.typing import Stream
 
+from aiter.ops.mha_v4 import AttentionPack
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 from .buffer_ops import buffer_load, buffer_store, create_buffer_resource_from_addr
@@ -344,6 +345,7 @@ def make_fused_a2a_kernel(
     codec="e4m3",
     hadamard=False,
     v4_output="",
+    v_pack=AttentionPack.DEFAULT,
     q_multiplier=1.0,
     v4_amax=False,
     fp8_fnuz=False,
@@ -821,10 +823,16 @@ def make_fused_a2a_kernel(
                         valid = global_start < seq_full
                         values = []
                         for half in range_constexpr(2):
-                            seq = valid.select(
-                                global_start - rank * seq_len + token_lane + half * 16,
-                                0,
-                            )
+                            seq = global_start - rank * seq_len + token_lane + half * 16
+                            if const_expr(v_pack == AttentionPack.V_FOR_FP6_P):
+                                # 64-aligned rank slices preserve the producer's
+                                # half-tile token frame, before the scale reduction.
+                                seq = (
+                                    (seq & ~0x24)
+                                    | ((seq & 0x04) << 3)
+                                    | ((seq & 0x20) >> 3)
+                                )
+                            seq = valid.select(seq, 0)
                             raw = fx.Vector(
                                 buf_copy_load(
                                     input_q,
@@ -976,6 +984,7 @@ def make_fused_a2a_jit(
     codec="e4m3",
     hadamard=False,
     v4_output="",
+    v_pack=AttentionPack.DEFAULT,
     q_multiplier=1.0,
     v4_amax=False,
     fp8_fnuz=False,
@@ -992,6 +1001,7 @@ def make_fused_a2a_jit(
         codec=codec,
         hadamard=hadamard,
         v4_output=v4_output,
+        v_pack=v_pack,
         q_multiplier=q_multiplier,
         v4_amax=v4_amax,
         fp8_fnuz=fp8_fnuz,
@@ -1008,6 +1018,7 @@ def make_fused_a2a_jit(
         codec,
         hadamard,
         v4_output,
+        v_pack,
         q_multiplier,
         v4_amax,
         fp8_fnuz,
