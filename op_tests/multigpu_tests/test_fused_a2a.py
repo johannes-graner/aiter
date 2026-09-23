@@ -133,7 +133,7 @@ def _fp6_levels(device):
     exponent, mantissa = codes >> 3, codes & 7
     return torch.where(
         exponent == 0,
-        mantissa.float() * 2.0**-2,
+        mantissa.float() * 2.0**-3,
         (1 + mantissa.float() / 8) * torch.exp2(exponent.float() - 1),
     )
 
@@ -237,9 +237,19 @@ def _check_native(rank, world_size, device, FusedA2AIntraNodeOp):
 
 
 def _valid_mxfp4_k_mask(raw, scales, mxfp4_k_view):
-    offsets = mxfp4_k_view(torch.arange(raw.numel(), device=raw.device), scales)
+    batch, sequence, heads, _ = scales.shape
+    tiles = (sequence + 127) // 128
     mask = torch.zeros_like(raw, dtype=torch.bool)
-    mask[offsets.flatten()] = True
+    # K bytes are chunk-interleaved in each physical 128-token tile.
+    for b in range(batch):
+        for h in range(heads):
+            for token in range(sequence):
+                tile = token // 128
+                in_tile = token % 128
+                base = ((b * heads + h) * tiles + tile) * 8192
+                for chunk in range(4):
+                    start = base + chunk * 2048 + in_tile * 16
+                    mask[start : start + 16] = True
     return mask
 
 
@@ -291,7 +301,6 @@ def _packed_reference(codec, role, value, softmax_scale, packers):
 def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases):
     from aiter.ops.mha_v4 import (
         mxfp4_k_view,
-        mxfp4_v_view,
         mxfp6_k_view,
         quantize_fp8,
         quantize_fp8_rotated,
@@ -364,10 +373,10 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
             elif role == 1 and codec == "mxfp4":
                 actual_scales = scales[role].view_as(expected_scales)
                 _assert_equal(actual_scales, expected_scales, f"{label} scales")
-                actual_view = mxfp4_k_view(payloads[role], actual_scales)
-                expected_view = mxfp4_k_view(expected_payload, expected_scales)
-                _assert_equal(actual_view, expected_view, f"{label} payload")
                 valid = _valid_mxfp4_k_mask(payloads[role], actual_scales, mxfp4_k_view)
+                _assert_equal(
+                    payloads[role][valid], expected_payload[valid], f"{label} payload"
+                )
                 _assert_equal(
                     payloads[role][~valid],
                     torch.zeros_like(payloads[role][~valid]),
@@ -396,37 +405,20 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
             _assert_equal(scales[2], expected_scales.flatten(), f"{name} V scales")
         else:
             actual_scales = scales[2].view_as(expected_scales)
-            expected_view = mxfp4_v_view(
-                expected_payload, expected_scales, sequence * world_size
-            )
-            actual_view = mxfp4_v_view(
-                payloads[2], actual_scales, sequence * world_size
-            )
-            _assert_equal(actual_view, expected_view, f"{name} V payload")
-            valid_payload = torch.zeros_like(payloads[2], dtype=torch.bool)
             heads = 8 // world_size
             padded = ((sequence * world_size + 127) // 128) * 128
-            for head in range(heads):
-                start = head * padded * 64
-                valid_payload[start : start + sequence * world_size * 64] = True
+            payload_bytes = heads * padded * 64
+            # V tokens are permuted across the full tile; invalid tokens are zero.
             _assert_equal(
-                payloads[2][~valid_payload],
-                torch.zeros_like(payloads[2][~valid_payload]),
-                f"{name} V padding",
+                payloads[2][:payload_bytes],
+                expected_payload[:payload_bytes],
+                f"{name} V payload",
             )
-            scale_rows = actual_scales.view(1, heads, -1, 4)
-            expected_scale_rows = expected_scales.view_as(scale_rows)
-            valid_scales = torch.zeros_like(scale_rows, dtype=torch.bool)
-            valid_scales[:, :, : sequence * world_size] = True
+            _assert_equal(actual_scales, expected_scales, f"{name} V scales")
             _assert_equal(
-                scale_rows[valid_scales],
-                expected_scale_rows[valid_scales],
-                f"{name} V scales",
-            )
-            _assert_equal(
-                scale_rows[~valid_scales],
-                torch.zeros_like(scale_rows[~valid_scales]),
-                f"{name} V scale padding",
+                payloads[2][payload_bytes:],
+                torch.zeros_like(payloads[2][payload_bytes:]),
+                f"{name} V slack",
             )
         checks += 2
     return checks
@@ -461,9 +453,7 @@ def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp):
         )
     matrix = create_hadamard_matrix(128, device=device, dtype=torch.float32)
     rotated = [
-        _all_to_all(
-            (value.float() @ matrix * 128**-0.5).to(torch.bfloat16), rank, world_size
-        )
+        _all_to_all(value.float() @ matrix * 128**-0.5, rank, world_size)
         for value in inputs[:2]
     ]
     for role, expected in enumerate(rotated):
@@ -474,7 +464,7 @@ def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp):
             on.scales_sets[0][role].view_as(scales),
             "mxfp4",
         ).to(torch.bfloat16)
-        # FP32 reference rotation can cross a codec midpoint before BF16 rounding.
+        # FP32 rotation order can differ between butterfly and matmul accumulation.
         mismatch_fraction = (actual_values != expected_values).float().mean().item()
         if mismatch_fraction > 1.0e-4:
             raise AssertionError(
