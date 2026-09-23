@@ -583,11 +583,10 @@ def make_fused_a2a_kernel(
             for part, state in range(
                 lane, fx.Int32(global_warp_num), fx.Int32(64), init=[maximum]
             ):
-                value = buffer_load(
+                value = buf_copy_load(
                     local_scales,
                     1 + dest_pe * global_warp_num + fx.Int32(part),
-                    vec_width=1,
-                    dtype=T.f32,
+                    fx.Float32,
                 )
                 result = yield [state[0].maximumf(value)]
             maximum = fx.Float32(result)
@@ -614,14 +613,14 @@ def make_fused_a2a_kernel(
             peer_warps = global_warp_num // npes
             scale_table = ptr_buf_tensor(addr_p2p_scale, fx.Int64)
             local_scale_base = buf_copy_load(scale_table, rank, fx.Int64)
-            local_scales = create_buffer_resource_from_addr(local_scale_base)
+            local_scales = ptr_buf_tensor(local_scale_base, fx.Float32)
             scale = fx.Float32(1.0)
             if const_expr(not v4_amax):
                 maximum = reduce_partial_amax(local_scales, dest_pe)
                 scale = maximum / fx.Float32(127.0 if codec == "int8" else 448.0)
                 scale = (scale > 0.0).select(scale, fx.Float32(1.0))
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
-                    buffer_store(scale, local_scales, 0)
+                    buf_copy_store(local_scales, 0, scale, fx.Float32)
 
             base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
             output = create_buffer_resource_from_addr(_uniform_pointer(base))
@@ -723,7 +722,7 @@ def make_fused_a2a_kernel(
             peer_chunks = total_chunks // npes
             scale_table = ptr_buf_tensor(addr_p2p_scale, fx.Int64)
             local_scale_base = buf_copy_load(scale_table, rank, fx.Int64)
-            local_scales = create_buffer_resource_from_addr(local_scale_base)
+            local_scales = ptr_buf_tensor(local_scale_base, fx.Float32)
             if const_expr(v4_amax):
                 maximum = fx.Float32(0.0)
                 for chunk, state in range(
@@ -752,7 +751,7 @@ def make_fused_a2a_kernel(
                 scale = (scale > 0.0).select(scale, fx.Float32(1.0))
                 reciprocal = fx.Float32(1.0) / scale
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
-                    buffer_store(scale, local_scales, 0)
+                    buf_copy_store(local_scales, 0, scale, fx.Float32)
                 base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
                 output = create_buffer_resource_from_addr(_uniform_pointer(base))
                 for chunk in range(
