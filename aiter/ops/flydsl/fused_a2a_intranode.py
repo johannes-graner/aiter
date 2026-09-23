@@ -8,7 +8,6 @@ from __future__ import annotations
 import functools
 import math
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.shmem as ms
 import torch
@@ -21,6 +20,7 @@ from .kernels.fused_a2a_intranode_gfx950 import (
     make_fused_a2a_jit,
     make_fused_a2a_reuse_jit,
 )
+from .kernels.tensor_shim import _run_compiled
 
 _DEFAULT_BLOCK_NUM = 128
 _DEFAULT_WARP_NUM_PER_BLOCK = 8
@@ -184,22 +184,39 @@ class FusedA2AIntraNodeOp:
 
         self.shape = tuple(shape)
         self.dtype = torch.bfloat16
+        heads_local = shape[2] // world_size
+        seq_full = shape[1] * world_size
+        mxfp4_k_size = heads_local * ((seq_full + 127) // 128) * 8192
+        mxfp4_v_size = heads_local * ((seq_full + 127) // 128) * 128 * 64 + 64
+        fp6_k_payload_size = heads_local * ((seq_full + 127) // 128) * 17408 + 256
+        fp6_k_scale_size = seq_full * heads_local * 4 + 64
+        if self.return_packed and any(codec == "mxfp4" for codec in self.codecs):
+            from aiter.ops.mha_v4_quant import (
+                mxfp4_k_raw_buffer_size,
+                mxfp4_v_raw_buffer_size,
+            )
+
+            mxfp4_k_size = mxfp4_k_raw_buffer_size(1, seq_full, heads_local)
+            mxfp4_v_size = mxfp4_v_raw_buffer_size(1, seq_full, heads_local)
+        if self.return_packed and any(codec == "mxfp6" for codec in self.codecs):
+            from aiter.ops.triton.quant.mxfp6_fmha_pack import fp6_k_raw_buffer_sizes
+
+            fp6_k_payload_size, fp6_k_scale_size = fp6_k_raw_buffer_sizes(
+                1, seq_full, heads_local
+            )
         payload_sizes = tuple(
             (
-                (shape[2] // world_size)
-                * ((shape[1] * world_size + 127) // 128)
-                * (
-                    17408
+                mxfp4_k_size
+                if self.return_packed and role == 1 and codec == "mxfp4"
+                else (
+                    fp6_k_payload_size
                     if self.return_packed and role == 1 and codec == "mxfp6"
-                    else 8192
+                    else (
+                        mxfp4_v_size
+                        if self.return_packed and role == 2 and codec == "mxfp4"
+                        else (_transport_bytes(numel, codec) if self.quant else numel)
+                    )
                 )
-                + (
-                    256
-                    if self.return_packed and role == 1 and codec == "mxfp6"
-                    else 64 if self.return_packed and role == 2 else 0
-                )
-                if self.return_packed and role in (1, 2) and codec in ("mxfp4", "mxfp6")
-                else (_transport_bytes(numel, codec) if self.quant else numel)
             )
             for role, codec in enumerate(self.codecs)
         )
@@ -208,15 +225,12 @@ class FusedA2AIntraNodeOp:
                 1 + world_size * block_num * 4
                 if per_tensor
                 else (
-                    (shape[2] // world_size)
-                    * ((shape[1] * world_size + 127) // 128)
-                    * 512
+                    heads_local * ((seq_full + 127) // 128) * 512
                     if self.return_packed and role == 2
-                    else numel // 32
-                    + (
-                        64
+                    else (
+                        fp6_k_scale_size
                         if self.return_packed and role == 1 and codec == "mxfp6"
-                        else 0
+                        else numel // 32
                     )
                 )
             )
@@ -325,53 +339,38 @@ class FusedA2AIntraNodeOp:
         ms.shmem_barrier_all()
         self._epoch = 0
         self._reuse_launch = make_fused_a2a_reuse_jit(rank=rank, npes=world_size)
-        self._reuse_compiled = None
 
         role_count = 3
-        self._launches = tuple(
-            make_fused_a2a_jit(
-                rank=rank,
-                npes=world_size,
-                heads=shape[2],
-                seq_len=shape[1],
-                head_dim=shape[3],
-                block_num=block_num,
-                warp_num_per_block=(
-                    4
-                    if (self.return_packed and i == 2) or v4_per_tensor[i]
-                    else warp_num_per_block
-                ),
-                quant=self.quant,
-                codec=self.codecs[i],
-                hadamard=self.hadamard and i < 2,
-                v4_output=_role_format(self.return_packed, i),
-                q_multiplier=q_multiplier,
-            )
+        self._jit_kwargs = tuple(
+            {
+                "rank": rank,
+                "npes": world_size,
+                "heads": shape[2],
+                "seq_len": shape[1],
+                "head_dim": shape[3],
+                "block_num": block_num,
+                "warp_num_per_block": role_warp_counts[i],
+                "quant": self.quant,
+                "codec": self.codecs[i],
+                "hadamard": self.hadamard and i < 2,
+                "v4_output": _role_format(self.return_packed, i),
+                "q_multiplier": q_multiplier,
+            }
             for i in range(role_count)
+        )
+        self._launches = tuple(
+            make_fused_a2a_jit(**kwargs) for kwargs in self._jit_kwargs
         )
         self._amax_launches = tuple(
             (
                 make_fused_a2a_jit(
-                    rank=rank,
-                    npes=world_size,
-                    heads=shape[2],
-                    seq_len=shape[1],
-                    head_dim=shape[3],
-                    block_num=block_num,
-                    warp_num_per_block=4,
-                    quant=self.quant,
-                    codec=self.codecs[i],
-                    hadamard=self.hadamard and i < 2,
-                    v4_output=_role_format(self.return_packed, i),
-                    v4_amax=True,
+                    **(kwargs | {"warp_num_per_block": 4, "v4_amax": True})
                 )
                 if v4_per_tensor[i]
                 else None
             )
-            for i in range(role_count)
+            for i, kwargs in enumerate(self._jit_kwargs)
         )
-        self._amax_compiled = [None] * len(self._amax_launches)
-        self._compiled = [None] * len(self._launches)
 
     def submit_role(self, role, input, stream=None):
         """Submit Q/K/V in order on one stream, retaining one parity for the trio.
@@ -400,14 +399,11 @@ class FusedA2AIntraNodeOp:
                 self.reuse_flags.data_ptr() + parity * self.reuse_flags.element_size(),
                 stream,
             )
-            if self._reuse_compiled is None:
-                self._reuse_compiled = flyc.compile(
-                    self._reuse_launch,
-                    *(fx.Int64(arg) for arg in reuse_args[:-1]),
-                    reuse_args[-1],
-                )
-            else:
-                self._reuse_compiled(*reuse_args)
+            _run_compiled(
+                self._reuse_launch,
+                *(fx.Int64(arg) for arg in reuse_args[:-1]),
+                reuse_args[-1],
+            )
         args = (
             input.data_ptr(),
             self.p2p_outputs_sets[parity][role].data_ptr(),
@@ -433,14 +429,11 @@ class FusedA2AIntraNodeOp:
                     stream,
                 )
                 # V completes the trio's receive-acquire handshake on this stream.
-                if self._dequant_compiled is None:
-                    self._dequant_compiled = flyc.compile(
-                        self._dequant_launch,
-                        *(fx.Int64(arg) for arg in args[:-1]),
-                        args[-1],
-                    )
-                else:
-                    self._dequant_compiled(*args)
+                _run_compiled(
+                    self._dequant_launch,
+                    *(fx.Int64(arg) for arg in args[:-1]),
+                    args[-1],
+                )
                 self._epoch += 1
                 return bf16_outputs
             self._epoch += 1
@@ -448,20 +441,7 @@ class FusedA2AIntraNodeOp:
         return None
 
     def _submit_role_launch(self, i, args):
+        launch_args = (*(fx.Int64(arg) for arg in args[:-1]), args[-1])
         if self._amax_launches[i] is not None:
-            if self._amax_compiled[i] is None:
-                self._amax_compiled[i] = flyc.compile(
-                    self._amax_launches[i],
-                    *(fx.Int64(arg) for arg in args[:-1]),
-                    args[-1],
-                )
-            else:
-                self._amax_compiled[i](*args)
-        if self._compiled[i] is None:
-            self._compiled[i] = flyc.compile(
-                self._launches[i],
-                *(fx.Int64(arg) for arg in args[:-1]),
-                args[-1],
-            )
-        else:
-            self._compiled[i](*args)
+            _run_compiled(self._amax_launches[i], *launch_args)
+        _run_compiled(self._launches[i], *launch_args)
