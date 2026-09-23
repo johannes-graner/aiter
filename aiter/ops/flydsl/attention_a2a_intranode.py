@@ -16,11 +16,11 @@ from mori.shmem import mori_shmem_create_tensor
 
 from aiter.ops.mha_v4 import AttentionPack
 
-from .kernels.fused_a2a_intranode_kernel import (
+from .kernels.attention_a2a_intranode_kernel import (
     _transport_bytes,
-    make_fused_a2a_dequant_jit,
-    make_fused_a2a_jit,
-    make_fused_a2a_reuse_jit,
+    make_attention_a2a_dequant_jit,
+    make_attention_a2a_jit,
+    make_attention_a2a_reuse_jit,
 )
 from .kernels.tensor_shim import _run_compiled
 
@@ -50,7 +50,7 @@ def _require_raw_buffer_extent(role, extent):
         raise ValueError(f"{role} extent {extent} exceeds raw-buffer limit")
 
 
-class FusedA2AIntraNodeOp:
+class AttentionA2AIntraNodeOp:
     """Own symmetric receive and handshake buffers for one tensor shape.
 
     Submit Q/K/V as three ordered per-role launches.
@@ -119,7 +119,7 @@ class FusedA2AIntraNodeOp:
         arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
         if arch not in {"gfx942", "gfx950"}:
             raise RuntimeError(
-                f"fused A2A intranode requires gfx942 or gfx950, got {arch}"
+                f"attention A2A intranode requires gfx942 or gfx950, got {arch}"
             )
         self.fp8_fnuz = arch == "gfx942"
         if self.return_packed and self.codecs[2] not in {"e4m3", "mxfp4"}:
@@ -375,7 +375,7 @@ class FusedA2AIntraNodeOp:
                 )
                 for _ in range(2)
             )
-            self._dequant_launch = make_fused_a2a_dequant_jit(
+            self._dequant_launch = make_attention_a2a_dequant_jit(
                 numel=numel, codec=self.codecs, fp8_fnuz=self.fp8_fnuz
             )
         self.xdb_mem = mori_shmem_create_tensor((world_size,), torch.int64)
@@ -418,7 +418,7 @@ class FusedA2AIntraNodeOp:
         )
         ms.shmem_barrier_all()
         self._epoch = 0
-        self._reuse_launch = make_fused_a2a_reuse_jit(rank=rank, npes=world_size)
+        self._reuse_launch = make_attention_a2a_reuse_jit(rank=rank, npes=world_size)
 
         role_count = 3
         self._jit_kwargs = tuple(
@@ -441,11 +441,11 @@ class FusedA2AIntraNodeOp:
             for i in range(role_count)
         )
         self._launches = tuple(
-            make_fused_a2a_jit(**kwargs) for kwargs in self._jit_kwargs
+            make_attention_a2a_jit(**kwargs) for kwargs in self._jit_kwargs
         )
         self._amax_launches = tuple(
             (
-                make_fused_a2a_jit(
+                make_attention_a2a_jit(
                     **(kwargs | {"warp_num_per_block": 4, "v4_amax": True})
                 )
                 if v4_per_tensor[i]

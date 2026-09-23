@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 
-"""Multi-rank correctness for fused intranode A2A transport."""
+"""Multi-rank correctness for attention intranode A2A transport."""
 
 from __future__ import annotations
 
@@ -191,10 +191,12 @@ def _dequantize(payload, scales, codec, fp8_dtype):
     return (values * torch.exp2(scales.float() - 127).unsqueeze(-1)).flatten(-2)
 
 
-def _check_bf16(rank, world_size, device, FusedA2AIntraNodeOp):
+def _check_bf16(rank, world_size, device, AttentionA2AIntraNodeOp):
     inputs = tuple(_input(rank + 19 * role, 8, 17, device) for role in range(3))
     expected = tuple(_all_to_all(value, rank, world_size) for value in inputs)
-    op = FusedA2AIntraNodeOp(rank=rank, world_size=world_size, shape=inputs[0].shape)
+    op = AttentionA2AIntraNodeOp(
+        rank=rank, world_size=world_size, shape=inputs[0].shape
+    )
     actual = _submit_roles(op, inputs)
     torch.cuda.synchronize()
     for role, (got, want) in enumerate(zip(actual, expected, strict=True)):
@@ -202,7 +204,9 @@ def _check_bf16(rank, world_size, device, FusedA2AIntraNodeOp):
     return 3
 
 
-def _check_native(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max):
+def _check_native(
+    rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype, fp8_max
+):
     inputs = tuple(_input(rank + 31 * role, 8, 17, device) for role in range(3))
     checks = 0
     for name, pair in _NATIVE_CASES:
@@ -218,7 +222,7 @@ def _check_native(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_
                     _all_to_all(scales, rank, world_size),
                 )
             )
-        op = FusedA2AIntraNodeOp(
+        op = AttentionA2AIntraNodeOp(
             rank=rank,
             world_size=world_size,
             shape=inputs[0].shape,
@@ -439,7 +443,7 @@ def _packed_reference(codec, role, value, softmax_scale, packers):
     return packers[codec][2](value)
 
 
-def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases):
+def _check_packed(rank, world_size, device, AttentionA2AIntraNodeOp, sequence, cases):
     from aiter.ops.mha_v4 import (
         mxfp6_k_view,
         quantize_fp8,
@@ -476,7 +480,7 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
                 if role == 2 and v_pack == AttentionPack.V_FOR_FP6_P
                 else _packed_reference(codec, role, full, softmax_scale, packers)
             )
-        op = FusedA2AIntraNodeOp(
+        op = AttentionA2AIntraNodeOp(
             rank=rank,
             world_size=world_size,
             shape=inputs[0].shape,
@@ -610,20 +614,20 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
     return checks
 
 
-def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype):
+def _check_hadamard(rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype):
     from aiter.ops.triton.quant.sage_attention_quant_wrappers import (
         create_hadamard_matrix,
     )
 
     inputs = tuple(_input(rank + 71 * role, 8, 17, device) for role in range(3))
-    off = FusedA2AIntraNodeOp(
+    off = AttentionA2AIntraNodeOp(
         rank=rank,
         world_size=world_size,
         shape=inputs[0].shape,
         quant=("mxfp4", "e4m3"),
         hadamard=False,
     )
-    on = FusedA2AIntraNodeOp(
+    on = AttentionA2AIntraNodeOp(
         rank=rank,
         world_size=world_size,
         shape=inputs[0].shape,
@@ -664,8 +668,8 @@ def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype):
     return 5
 
 
-def _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max):
-    op = FusedA2AIntraNodeOp(
+def _check_reuse(rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype, fp8_max):
+    op = AttentionA2AIntraNodeOp(
         rank=rank,
         world_size=world_size,
         shape=(1, 17, 8, 128),
@@ -702,10 +706,14 @@ def _check_reuse(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_m
     return len(consumers)
 
 
-def _check_wan_2_2(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max):
+def _check_wan_2_2(
+    rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype, fp8_max
+):
     inputs = tuple(_input(rank + 131 * role, 40, 9419, device) for role in range(3))
     checks = 0
-    bf16 = FusedA2AIntraNodeOp(rank=rank, world_size=world_size, shape=inputs[0].shape)
+    bf16 = AttentionA2AIntraNodeOp(
+        rank=rank, world_size=world_size, shape=inputs[0].shape
+    )
     actual = _submit_roles(bf16, inputs)
     torch.cuda.synchronize()
     for role, (got, value) in enumerate(zip(actual, inputs, strict=True)):
@@ -716,7 +724,7 @@ def _check_wan_2_2(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8
             f"wan_2_2 bf16 {'QKV'[role]}",
         )
         checks += 1
-    quant = FusedA2AIntraNodeOp(
+    quant = AttentionA2AIntraNodeOp(
         rank=rank,
         world_size=world_size,
         shape=inputs[0].shape,
@@ -751,7 +759,7 @@ def _run_rank(
     device = torch.device("cuda", rank)
     import mori.shmem as ms
 
-    from aiter.ops.flydsl.fused_a2a_intranode import FusedA2AIntraNodeOp
+    from aiter.ops.flydsl.attention_a2a_intranode import AttentionA2AIntraNodeOp
 
     dist.init_process_group(
         "cpu:gloo,cuda:nccl",
@@ -766,28 +774,28 @@ def _run_rank(
         ms.shmem_torch_process_group_init("mori")
         checks = 0
         if run_full:
-            checks += _check_bf16(rank, world_size, device, FusedA2AIntraNodeOp)
+            checks += _check_bf16(rank, world_size, device, AttentionA2AIntraNodeOp)
             checks += _check_native(
-                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max
+                rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype, fp8_max
             )
             checks += _check_packed(
-                rank, world_size, device, FusedA2AIntraNodeOp, 32, packed_cases
+                rank, world_size, device, AttentionA2AIntraNodeOp, 32, packed_cases
             )
             checks += _check_hadamard(
-                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype
+                rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype
             )
             checks += _check_reuse(
-                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max
+                rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype, fp8_max
             )
             checks += _check_wan_2_2(
-                rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_max
+                rank, world_size, device, AttentionA2AIntraNodeOp, fp8_dtype, fp8_max
             )
         if run_tail:
             checks += _check_packed(
                 rank,
                 world_size,
                 device,
-                FusedA2AIntraNodeOp,
+                AttentionA2AIntraNodeOp,
                 32,
                 (_PackedCase("mxfp4-tail", "mxfp4", "mxfp4"),),
             )
@@ -795,7 +803,7 @@ def _run_rank(
                 rank,
                 world_size,
                 device,
-                FusedA2AIntraNodeOp,
+                AttentionA2AIntraNodeOp,
                 64,
                 (
                     _PackedCase(
@@ -846,7 +854,7 @@ def _run_world(world_size, run_full, run_tail, fp8_dtype, fp8_max, packed_cases)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Fused intranode A2A correctness")
+    parser = argparse.ArgumentParser(description="Attention intranode A2A correctness")
     parser.add_argument(
         "--world-sizes",
         type=int,

@@ -26,16 +26,16 @@ from .communication_ops_utils import (
 from .quant_utils import emit_f32_to_e2m1, emit_f32_to_e2m3, emit_mx_e8m0_scale
 from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
-_JIT_CACHE_TAG = "fused_a2a_intranode"
+_JIT_CACHE_TAG = "attention_a2a_intranode"
 _TRANSPORT_CHUNK_BYTES = 16
 _PUSH_PIPELINE_DEPTH = 16
 
 
-def make_fused_a2a_reuse_jit(*, rank, npes):
+def make_attention_a2a_reuse_jit(*, rank, npes):
     """Gate parity reuse on stream-ordered consumer completion at every rank."""
 
     @flyc.kernel(known_block_size=[64, 1, 1])
-    def fused_a2a_reuse_barrier(
+    def attention_a2a_reuse_barrier(
         addr_ready_mem: fx.Int64,
         addr_p2p_ready_mem: fx.Int64,
         addr_ready_flag: fx.Int64,
@@ -71,7 +71,7 @@ def make_fused_a2a_reuse_jit(*, rank, npes):
         stream: Stream = Stream(None),  # noqa: B008
     ):
         _ = key
-        fused_a2a_reuse_barrier(
+        attention_a2a_reuse_barrier(
             addr_ready_mem, addr_p2p_ready_mem, addr_ready_flag
         ).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
 
@@ -332,7 +332,7 @@ def _hadamard_head(values, lane, head_dim):
     return fx.Vector.from_elements(result, fx.Float32) * (head_dim**-0.5)
 
 
-def make_fused_a2a_kernel(
+def make_attention_a2a_kernel(
     *,
     rank,
     npes,
@@ -395,7 +395,7 @@ def make_fused_a2a_kernel(
     )
 
     @flyc.kernel(known_block_size=[warp_num_per_block * 64, 1, 1])
-    def fused_a2a_single_push(
+    def attention_a2a_single_push(
         addr_input: fx.Int64,
         addr_p2p_output: fx.Int64,
         addr_p2p_scale: fx.Int64,
@@ -968,10 +968,10 @@ def make_fused_a2a_kernel(
             fence_system_acquire()
         fx.barrier()
 
-    return fused_a2a_single_push
+    return attention_a2a_single_push
 
 
-def make_fused_a2a_jit(
+def make_attention_a2a_jit(
     *,
     rank,
     npes,
@@ -989,7 +989,7 @@ def make_fused_a2a_jit(
     v4_amax=False,
     fp8_fnuz=False,
 ):
-    kernel = make_fused_a2a_kernel(
+    kernel = make_attention_a2a_kernel(
         rank=rank,
         npes=npes,
         heads=heads,
@@ -1054,7 +1054,7 @@ def make_fused_a2a_jit(
     return launch
 
 
-def make_fused_a2a_dequant_jit(*, numel, codec="e4m3", fp8_fnuz=False):
+def make_attention_a2a_dequant_jit(*, numel, codec="e4m3", fp8_fnuz=False):
     block_threads = 256
     vec = 8
     codecs = (codec,) * 3 if isinstance(codec, str) else codec
@@ -1123,7 +1123,7 @@ def make_fused_a2a_dequant_jit(*, numel, codec="e4m3", fp8_fnuz=False):
             buf_copy_store(output, offset // 2, bf16.bitcast(fx.Int32), fx.Int32, 4)
 
     @flyc.kernel(known_block_size=[block_threads, 1, 1])
-    def fused_a2a_dequant(
+    def attention_a2a_dequant(
         addr_q: fx.Int64,
         addr_k: fx.Int64,
         addr_v: fx.Int64,
@@ -1158,7 +1158,7 @@ def make_fused_a2a_dequant_jit(*, numel, codec="e4m3", fp8_fnuz=False):
         stream: Stream = Stream(None),  # noqa: B008
     ):
         _ = key
-        fused_a2a_dequant(
+        attention_a2a_dequant(
             addr_q,
             addr_k,
             addr_v,
