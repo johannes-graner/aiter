@@ -4,7 +4,7 @@
 """Shared MX-format quantization IR helpers for FlyDSL kernels.
 
 These functions emit MLIR/LLVM IR for the per-block E8M0 scale calculation
-and f32 -> fp4 (e2m1) / fp6 (e2m3, e3m2) conversions. They are *IR builders* -- you must
+and f32 -> fp4 (e2m1) / fp6 (e2m3) conversions. They are *IR builders* -- you must
 call them inside an active ``InsertionPoint`` (i.e. while the FlyDSL DSL
 is mid-build of a kernel function), and they emit the same arith / LLVM
 ops the kernels would otherwise emit inline.
@@ -143,8 +143,7 @@ def emit_mx_e8m0_scale(
         # ceil_pow2(amax / max_pos): multiply by reciprocal of max_pos to get
         # the working value, then bump the exponent if any mantissa bit is
         # set. Bit-equivalent to HIP ``aiter::fp_f32_to_e8m0_scale<RoundUp,
-        # FP4_E2M1>`` and to PyTorch torchao ``_to_mx_rceil`` (modulo
-        # the GPU-vs-CPU fp32 ULP boundary effects documented in the PR).
+        # FP4_E2M1>`` and to PyTorch torchao ``_to_mx_rceil``)
         c_inv_max_pos = arith.constant(max_pos_inv_bits, type=T.i32)
         inv_max_pos_f32 = c_inv_max_pos.bitcast(T.f32)
         working = local_max * inv_max_pos_f32
@@ -212,7 +211,7 @@ def emit_f32_to_e2m1(qx_f32):
     - HIP gfx950 HW builtin ``v_cvt_pk_fp4_*`` (exact RNE)
     - HIP gfx942 SW fallback ``even_round_e2m1`` (algorithmically equivalent
       RHA; can differ from the CPU ref by <=1 ULP at FP4 round thresholds
-      due to GPU vs CPU fp32 computation order, see PR notes)
+      due to GPU vs CPU fp32 computation order)
 
     Args:
         qx_f32: f32 IR value, the already-scaled value ``act * quant_scale``.
@@ -288,11 +287,6 @@ def emit_f32_to_e2m3(qx_f32):
     Returns an i32 six-bit code (sign in bit 5), including signed zero.
     """
     return _emit_f32_to_fp6(qx_f32, mbits=3, bias=1, max_bits=0x40F00000)
-
-
-def emit_f32_to_e3m2(qx_f32):
-    """Convert scaled f32 to OCP FP6 E3M2, RNE with finite saturation."""
-    return _emit_f32_to_fp6(qx_f32, mbits=2, bias=3, max_bits=0x41E00000)
 
 
 def emit_amax_e8m0_native_scale(all_vals, *, wave_size, dtype=_D.FP8_E4M3):

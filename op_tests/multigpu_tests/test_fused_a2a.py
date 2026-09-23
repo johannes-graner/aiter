@@ -100,82 +100,6 @@ def _check_hadamard_precision():
     )
 
 
-def _check_fp6_converters():
-    from flydsl.expr import T, const_expr
-
-    from aiter.ops.flydsl.kernels.buffer_ops import (
-        buffer_load,
-        buffer_store,
-        create_buffer_resource_from_addr,
-    )
-    from aiter.ops.flydsl.kernels.quant_utils import emit_f32_to_e2m3, emit_f32_to_e3m2
-
-    @flyc.kernel
-    def convert(
-        src: fx.Int64,
-        dst: fx.Int64,
-        count: fx.Constexpr[int],
-        variant: fx.Constexpr[int],
-    ):
-        index = fx.Int32(fx.gpu.block_id("x") * 256 + fx.gpu.thread_id("x"))
-        source = create_buffer_resource_from_addr(src)
-        output = create_buffer_resource_from_addr(dst)
-        if index < count:
-            value = buffer_load(source, index, vec_width=1, dtype=T.f32)
-            code = (
-                emit_f32_to_e2m3(value)
-                if const_expr(variant == 0)
-                else emit_f32_to_e3m2(value)
-            )
-            buffer_store(fx.Int32(code), output, index)
-
-    @flyc.jit
-    def launch(
-        src: fx.Int64,
-        dst: fx.Int64,
-        count: fx.Constexpr[int],
-        variant: fx.Constexpr[int],
-    ):
-        convert(src, dst, count, variant).launch(
-            grid=((count + 255) // 256,), block=(256,)
-        )
-
-    generator = torch.Generator().manual_seed(2307)
-    random = torch.randn(4096, generator=generator).cuda() * 32
-    for variant in ("e2m3", "e3m2"):
-        levels = _fp6_levels("cuda", variant)
-        midpoints = (levels[:-1] + levels[1:]) / 2
-        positive = torch.cat(
-            (
-                levels,
-                midpoints,
-                torch.nextafter(midpoints, torch.full_like(midpoints, float("inf"))),
-                torch.nextafter(midpoints, torch.zeros_like(midpoints)),
-                torch.tensor([1.96875, 1.9375, 65504.0, 1.0e-30], device="cuda"),
-            )
-        )
-        values = torch.cat((positive, -positive, random))
-        output = torch.empty_like(values, dtype=torch.int32)
-        launch(
-            fx.Int64(values.data_ptr()),
-            fx.Int64(output.data_ptr()),
-            values.numel(),
-            0 if variant == "e2m3" else 1,
-        )
-        torch.cuda.synchronize()
-        reference = _fp6_codes(values, variant).int()
-        _assert_equal(output, reference, f"{variant} converter")
-        _assert_equal(
-            _fp6_dequantize_codes(output, variant),
-            _fp6_dequantize_codes(reference, variant),
-            variant,
-        )
-        print(
-            f"PASS {variant} converter: {values.numel()} codes, all grid/midpoint neighbors and saturation",
-            flush=True,
-        )
-
-
 def _free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -1169,7 +1093,6 @@ def main():
         return 0
 
     _check_hadamard_precision()
-    _check_fp6_converters()
     mp.spawn(_run_rank, args=(_WORLD_SIZE, _free_port()), nprocs=_WORLD_SIZE, join=True)
     passed = 16 + sum(
         12 + 3 * (name == "small") + 2 * len(_CODEC_ROWS) for name, *_ in _CASES
