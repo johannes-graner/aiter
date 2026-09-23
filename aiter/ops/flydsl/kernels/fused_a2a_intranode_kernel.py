@@ -365,11 +365,15 @@ def make_fused_a2a_kernel(
     block_threads = 64
     hd = heads * head_dim
     tile = block_threads * vec
-    if hd % tile != 0 or tile % head_dim != 0:
-        raise ValueError(
-            f"unsupported per-tensor Q/K tiling for H={heads}, D={head_dim}"
-        )
-    n_tiles = hd // tile
+    uses_per_tensor_qk = formats[0] in ("q", "k") and codec in ("int8", "e4m3")
+    if uses_per_tensor_qk:
+        if hd % tile != 0 or tile % head_dim != 0:
+            raise ValueError(
+                f"unsupported packed per-tensor INT8/E4M3 Q/K tiling for H={heads}, D={head_dim}"
+            )
+        n_tiles = hd // tile
+    else:
+        n_tiles = 0
     shared_storage = fx.struct(
         type(
             "_SharedStorage",
@@ -387,8 +391,8 @@ def make_fused_a2a_kernel(
         )
     )
 
-    @flyc.jit
-    def push_body(
+    @flyc.kernel(known_block_size=[warp_num_per_block * 64, 1, 1])
+    def fused_a2a_single_push(
         addr_input: fx.Int64,
         addr_p2p_output: fx.Int64,
         addr_p2p_scale: fx.Int64,
@@ -397,6 +401,7 @@ def make_fused_a2a_kernel(
         addr_xdb_flag: fx.Int64,
         addr_grid_barrier: fx.Int64,
     ):
+        # The per-role launch retains the complete receive-acquire handshake.
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         lane = tid & 63
@@ -959,27 +964,6 @@ def make_fused_a2a_kernel(
             spin_until_ge_i64(peer_slot, xdb_cur_flag)
             fence_system_acquire()
         fx.barrier()
-
-    @flyc.kernel(known_block_size=[warp_num_per_block * 64, 1, 1])
-    def fused_a2a_single_push(
-        addr_input: fx.Int64,
-        addr_p2p_output: fx.Int64,
-        addr_p2p_scale: fx.Int64,
-        addr_xdb_mem: fx.Int64,
-        addr_p2p_xdb_mem: fx.Int64,
-        addr_xdb_flag: fx.Int64,
-        addr_grid_barrier: fx.Int64,
-    ):
-        # The per-role launch retains the complete receive-acquire handshake.
-        push_body(
-            addr_input,
-            addr_p2p_output,
-            addr_p2p_scale,
-            addr_xdb_mem,
-            addr_p2p_xdb_mem,
-            addr_xdb_flag,
-            addr_grid_barrier,
-        )
 
     return fused_a2a_single_push
 

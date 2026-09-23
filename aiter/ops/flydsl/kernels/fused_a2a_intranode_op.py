@@ -79,7 +79,6 @@ class FusedA2AIntraNodeOp:
         rank,
         world_size,
         shape,
-        dtype=torch.bfloat16,
         block_num=_DEFAULT_BLOCK_NUM,
         warp_num_per_block=_DEFAULT_WARP_NUM_PER_BLOCK,
         quant: str | tuple[str, str] | None = None,
@@ -132,10 +131,6 @@ class FusedA2AIntraNodeOp:
             if self.return_packed and self.codecs[0] not in ("int8", "e4m3")
             else 1.0
         )
-        if dtype != torch.bfloat16 and not (self.quant and dtype == torch.uint8):
-            raise ValueError(
-                f"expected torch.bfloat16 or torch.uint8 with quant enabled, got {dtype}"
-            )
         if world_size <= 0 or world_size > _MAX_INTRANODE_NPES:
             raise ValueError(f"world_size must be in [1, 8], got {world_size}")
         if rank < 0 or rank >= world_size:
@@ -162,13 +157,10 @@ class FusedA2AIntraNodeOp:
             numel *= dim
         if numel % world_size != 0:
             raise ValueError("input numel must divide evenly across ranks")
-        payload_dtype = torch.uint8 if self.quant else dtype
+        payload_dtype = torch.uint8 if self.quant else torch.bfloat16
 
-        self.rank = rank
-        self.world_size = world_size
         self.shape = tuple(shape)
         self.dtype = torch.bfloat16
-        self.peer_numel = numel // world_size
         payload_sizes = tuple(
             (
                 (shape[2] // world_size)
@@ -195,12 +187,12 @@ class FusedA2AIntraNodeOp:
             )
             for _ in range(2)
         )
-        self.v4_per_tensor = tuple(
+        v4_per_tensor = tuple(
             (self.return_packed and role == 2 and codec == "e4m3")
             or (self.return_packed and role in (0, 1) and codec in ("int8", "e4m3"))
             for role, codec in enumerate(self.codecs)
         )
-        if any(self.v4_per_tensor) and block_num * 4 % world_size:
+        if any(v4_per_tensor) and block_num * 4 % world_size:
             raise ValueError(
                 "V4 per-tensor output requires the wave count divisible by world_size"
             )
@@ -231,7 +223,7 @@ class FusedA2AIntraNodeOp:
                     torch.float32 if per_tensor else torch.uint8,
                 )
                 for role, (codec, per_tensor) in enumerate(
-                    zip(self.codecs, self.v4_per_tensor)
+                    zip(self.codecs, v4_per_tensor)
                 )
             )
             for _ in range(2)
@@ -239,11 +231,11 @@ class FusedA2AIntraNodeOp:
         self.scales_sets = tuple(
             tuple(
                 scale[:1] if per_tensor else scale
-                for scale, per_tensor in zip(scales, self.v4_per_tensor)
+                for scale, per_tensor in zip(scales, v4_per_tensor)
             )
             for scales in self.scale_storage_sets
         )
-        self.output = self.outputs_sets[0][0]
+        device = self.outputs_sets[0][0].device
         self.bf16_outputs_sets = ()
         self._dequant_launch = None
         self._dequant_compiled = None
@@ -251,7 +243,7 @@ class FusedA2AIntraNodeOp:
             # Local consumers retain the same two-parity lifetime as received payloads.
             self.bf16_outputs_sets = tuple(
                 tuple(
-                    torch.empty(numel, dtype=torch.bfloat16, device=self.output.device)
+                    torch.empty(numel, dtype=torch.bfloat16, device=device)
                     for _ in range(3)
                 )
                 for _ in range(2)
@@ -266,7 +258,7 @@ class FusedA2AIntraNodeOp:
         )
         for ready_mem in self.reuse_mem_sets:
             ready_mem.zero_()
-        self.reuse_flags = torch.ones(2, dtype=torch.int64, device=self.output.device)
+        self.reuse_flags = torch.ones(2, dtype=torch.int64, device=device)
         for scales in self.scales_sets:
             for role, (scale, codec) in enumerate(zip(scales, self.codecs)):
                 if self.return_packed and role == 1 and codec == "mxfp6":
@@ -275,29 +267,23 @@ class FusedA2AIntraNodeOp:
             for output in outputs:
                 output.zero_()
         self.xdb_mem.zero_()
-        self.xdb_flag = torch.ones(1, dtype=torch.int64, device=self.output.device)
-        self.grid_barrier = torch.zeros(1, dtype=torch.int32, device=self.output.device)
+        self.xdb_flag = torch.ones(1, dtype=torch.int64, device=device)
+        self.grid_barrier = torch.zeros(1, dtype=torch.int32, device=device)
 
         ms.shmem_barrier_all()
         self.p2p_outputs_sets = tuple(
             tuple(
-                _build_p2p_table(output, rank, world_size, self.output.device)
-                for output in outputs
+                _build_p2p_table(output, rank, world_size, device) for output in outputs
             )
             for outputs in self.outputs_sets
         )
         self.p2p_scales_sets = tuple(
-            tuple(
-                _build_p2p_table(scale, rank, world_size, self.output.device)
-                for scale in scales
-            )
+            tuple(_build_p2p_table(scale, rank, world_size, device) for scale in scales)
             for scales in self.scale_storage_sets
         )
-        self.p2p_xdb_mem = _build_p2p_table(
-            self.xdb_mem, rank, world_size, self.output.device
-        )
+        self.p2p_xdb_mem = _build_p2p_table(self.xdb_mem, rank, world_size, device)
         self.p2p_reuse_mem_sets = tuple(
-            _build_p2p_table(ready_mem, rank, world_size, self.output.device)
+            _build_p2p_table(ready_mem, rank, world_size, device)
             for ready_mem in self.reuse_mem_sets
         )
         ms.shmem_barrier_all()
@@ -316,7 +302,7 @@ class FusedA2AIntraNodeOp:
                 block_num=block_num,
                 warp_num_per_block=(
                     4
-                    if (self.return_packed and i == 2) or self.v4_per_tensor[i]
+                    if (self.return_packed and i == 2) or v4_per_tensor[i]
                     else warp_num_per_block
                 ),
                 quant=self.quant,
@@ -343,7 +329,7 @@ class FusedA2AIntraNodeOp:
                     v4_output=_role_format(self.return_packed, i),
                     v4_amax=True,
                 )
-                if self.v4_per_tensor[i]
+                if v4_per_tensor[i]
                 else None
             )
             for i in range(role_count)

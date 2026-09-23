@@ -955,7 +955,6 @@ def _run_rank(
                 rank=rank,
                 world_size=world_size,
                 shape=q.shape,
-                dtype=q.dtype,
             )
             # Cover the compiled fast path and both receive-buffer parities.
             for epoch in range(3):
