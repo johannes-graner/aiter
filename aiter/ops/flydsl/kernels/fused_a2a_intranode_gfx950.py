@@ -23,7 +23,7 @@ from .communication_ops_utils import (
     store_i64_global_system,
 )
 from .quant_utils import emit_f32_to_e2m1, emit_f32_to_e2m3, emit_mx_e8m0_scale
-from .tensor_shim import buf_copy_load, ptr_buf_tensor
+from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 _JIT_CACHE_TAG = "fused_a2a_intranode"
 _TRANSPORT_CHUNK_BYTES = 16
@@ -255,10 +255,8 @@ def _store_fp6(words, resource, chunk):
             buffer_store(words[i], resource, chunk // 2 * 3 + i)
 
 
-def _load_fp6(resource, chunk):
-    words = fx.Vector(
-        buffer_load(resource, chunk // 2 * 3 + chunk % 2, vec_width=2, dtype=T.i32)
-    )
+def _load_fp6(payload, chunk):
+    words = buf_copy_load(payload, chunk // 2 * 3 + chunk % 2, fx.Int32, 2)
     first, second = fx.Uint32(words[0]), fx.Uint32(words[1])
     odd = chunk % 2 != 0
     lo = odd.select((first >> 16) | (second << 16), first)
@@ -1049,13 +1047,21 @@ def make_fused_a2a_dequant_jit(*, numel, codec="e4m3"):
         role_codec: fx.Constexpr[str],
     ):
         packing = 2 if role_codec == "mxfp4" else 1
-        payload = create_buffer_resource_from_addr(
-            addr_payload, num_records_bytes=_transport_bytes(numel, role_codec)
+        payload = ptr_buf_tensor(
+            addr_payload,
+            fx.Int32,
+            unit_elems=1 if packing == 2 else 2,
+            unit_stride=1,
+            num_records_bytes=_transport_bytes(numel, role_codec),
         )
-        scales = create_buffer_resource_from_addr(
-            addr_scale, num_records_bytes=numel // 32
+        scales = ptr_buf_tensor(addr_scale, fx.Int32, num_records_bytes=numel // 32)
+        output = ptr_buf_tensor(
+            addr_out,
+            fx.Int32,
+            unit_elems=4,
+            unit_stride=1,
+            num_records_bytes=numel * 2,
         )
-        output = create_buffer_resource_from_addr(addr_out, num_records_bytes=numel * 2)
         offset = fx.Int32(
             (fx.gpu.block_id("x") * block_threads + fx.gpu.thread_id("x")) * vec
         )
@@ -1065,20 +1071,16 @@ def make_fused_a2a_dequant_jit(*, numel, codec="e4m3"):
                 if const_expr(role_codec == "mxfp6")
                 else (
                     fx.Vector.from_elements(
-                        [buffer_load(payload, offset // 8, vec_width=1, dtype=T.i32)],
+                        [buf_copy_load(payload, offset // 8)],
                         fx.Int32,
                     )
                     if const_expr(packing == 2)
-                    else fx.Vector(
-                        buffer_load(payload, offset // 4, vec_width=2, dtype=T.i32)
-                    )
+                    else fx.Vector(buf_copy_load(payload, offset // 4, fx.Int32, 2))
                 )
             )
             # Four neighboring lanes share a scale; four scales fit in one dword.
             scale_index = offset // 32
-            scale_word = fx.Uint32(
-                buffer_load(scales, scale_index // 4, vec_width=1, dtype=T.i32)
-            )
+            scale_word = fx.Uint32(buf_copy_load(scales, scale_index // 4))
             exponent = (scale_word >> ((scale_index % 4) * 8)) & 255
             scale_bits = (exponent == 0).select(fx.Uint32(0x00400000), exponent << 23)
             scale_bits = (exponent == 255).select(fx.Uint32(0x7FC00000), scale_bits)
@@ -1097,7 +1099,7 @@ def make_fused_a2a_dequant_jit(*, numel, codec="e4m3"):
                 values.append(pair[0] * scale)
                 values.append(pair[1] * scale)
             bf16 = fx.Vector.from_elements(values, fx.Float32).to(fx.BFloat16)
-            buffer_store(bf16, output, offset)
+            buf_copy_store(output, offset // 2, bf16.bitcast(fx.Int32), fx.Int32, 4)
 
     @flyc.kernel(known_block_size=[block_threads, 1, 1])
     def fused_a2a_dequant(
