@@ -25,6 +25,7 @@ from .kernels.fused_a2a_intranode_gfx950 import (
 _DEFAULT_BLOCK_NUM = 128
 _DEFAULT_WARP_NUM_PER_BLOCK = 8
 _MAX_INTRANODE_NPES = 8
+_MAX_RAW_BUFFER_BYTES = 0xFFFFFFFF
 
 
 def _role_format(return_packed, role):
@@ -41,6 +42,11 @@ def _build_p2p_table(tensor, rank, world_size, device):
     for peer in range(world_size):
         table[peer] = ms.shmem_ptr_p2p(tensor.data_ptr(), rank, peer)
     return table
+
+
+def _require_raw_buffer_extent(role, extent):
+    if extent > _MAX_RAW_BUFFER_BYTES:
+        raise ValueError(f"{role} extent {extent} exceeds raw-buffer limit")
 
 
 class FusedA2AIntraNodeOp:
@@ -120,12 +126,14 @@ class FusedA2AIntraNodeOp:
             if self.return_packed and self.codecs[0] not in ("int8", "e4m3")
             else 1.0
         )
-        if world_size <= 0 or world_size > _MAX_INTRANODE_NPES:
-            raise ValueError(f"world_size must be in [1, 8], got {world_size}")
+        if world_size not in (2, 4, 8):
+            raise ValueError(f"world_size must be one of 2, 4, 8; got {world_size}")
         if rank < 0 or rank >= world_size:
             raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
         if len(shape) != 4 or shape[0] != 1 or shape[-1] != 128:
             raise ValueError(f"expected input shape [1, S, H, 128], got {tuple(shape)}")
+        if any(dim <= 0 for dim in shape):
+            raise ValueError("input dimensions must be nonzero")
         if self.return_packed and shape[1] % 32 != 0:
             raise ValueError("V4 V output requires seq_local divisible by 32")
         if shape[2] % world_size != 0:
@@ -134,7 +142,12 @@ class FusedA2AIntraNodeOp:
             )
         if block_num <= 0 or warp_num_per_block <= 0:
             raise ValueError("launch geometry must be positive")
-        cu_count = _device_cu_count(torch.cuda.current_device())
+        device_index = torch.cuda.current_device()
+        self.device = torch.device("cuda", device_index)
+        arch = torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
+        if arch != "gfx950":
+            raise RuntimeError(f"fused A2A intranode requires gfx950, got {arch}")
+        cu_count = _device_cu_count(device_index)
         if block_num > cu_count:
             raise ValueError(
                 f"block_num={block_num} exceeds device CU count ({cu_count}); "
@@ -147,6 +160,27 @@ class FusedA2AIntraNodeOp:
         if numel % world_size != 0:
             raise ValueError("input numel must divide evenly across ranks")
         payload_dtype = torch.uint8 if self.quant else torch.bfloat16
+        v4_per_tensor = tuple(
+            (self.return_packed and role == 2 and codec == "e4m3")
+            or (self.return_packed and role in (0, 1) and codec in ("int8", "e4m3"))
+            for role, codec in enumerate(self.codecs)
+        )
+        role_warp_counts = tuple(
+            (
+                4
+                if (self.return_packed and role == 2) or v4_per_tensor[role]
+                else warp_num_per_block
+            )
+            for role in range(3)
+        )
+        for role, role_warp_count in enumerate(role_warp_counts):
+            total_waves = block_num * role_warp_count
+            peer_waves = total_waves // world_size
+            if peer_waves < 1 or total_waves % world_size:
+                raise ValueError(
+                    f"role {'qkv'[role]} requires total_waves={total_waves} "
+                    f"divisible by world_size={world_size}"
+                )
 
         self.shape = tuple(shape)
         self.dtype = torch.bfloat16
@@ -169,6 +203,49 @@ class FusedA2AIntraNodeOp:
             )
             for role, codec in enumerate(self.codecs)
         )
+        scale_storage_sizes = tuple(
+            (
+                1 + world_size * block_num * 4
+                if per_tensor
+                else (
+                    (shape[2] // world_size)
+                    * ((shape[1] * world_size + 127) // 128)
+                    * 512
+                    if self.return_packed and role == 2
+                    else numel // 32
+                    + (
+                        64
+                        if self.return_packed and role == 1 and codec == "mxfp6"
+                        else 0
+                    )
+                )
+            )
+            for role, (codec, per_tensor) in enumerate(zip(self.codecs, v4_per_tensor))
+        )
+        for role, size in enumerate(payload_sizes):
+            _require_raw_buffer_extent(
+                f"{'qkv'[role]} output",
+                size * torch.empty((), dtype=payload_dtype).element_size(),
+            )
+        for role, (size, per_tensor) in enumerate(
+            zip(scale_storage_sizes, v4_per_tensor)
+        ):
+            _require_raw_buffer_extent(
+                f"{'qkv'[role]} scale",
+                size * (4 if per_tensor else 1),
+            )
+        for role in range(3):
+            _require_raw_buffer_extent(f"{'qkv'[role]} input", numel * 2)
+        for name, extent in (
+            ("p2p output table", world_size * 8),
+            ("p2p scale table", world_size * 8),
+            ("xdb memory", world_size * 8),
+            ("reuse memory", world_size * 8),
+            ("reuse flags", 2 * 8),
+            ("xdb flag", 8),
+            ("grid barrier", 4),
+        ):
+            _require_raw_buffer_extent(name, extent)
         self.outputs_sets = tuple(
             tuple(
                 mori_shmem_create_tensor((size,), payload_dtype)
@@ -176,44 +253,14 @@ class FusedA2AIntraNodeOp:
             )
             for _ in range(2)
         )
-        v4_per_tensor = tuple(
-            (self.return_packed and role == 2 and codec == "e4m3")
-            or (self.return_packed and role in (0, 1) and codec in ("int8", "e4m3"))
-            for role, codec in enumerate(self.codecs)
-        )
-        if any(v4_per_tensor) and block_num * 4 % world_size:
-            raise ValueError(
-                "V4 per-tensor output requires the wave count divisible by world_size"
-            )
         # Per-tensor outputs retain exchanged amax metadata after their scalar descale.
         self.scale_storage_sets = tuple(
             tuple(
                 mori_shmem_create_tensor(
-                    (
-                        (
-                            1 + world_size * block_num * 4
-                            if per_tensor
-                            else (
-                                (shape[2] // world_size)
-                                * ((shape[1] * world_size + 127) // 128)
-                                * 512
-                                if self.return_packed and role == 2
-                                else numel // 32
-                                + (
-                                    64
-                                    if self.return_packed
-                                    and role == 1
-                                    and codec == "mxfp6"
-                                    else 0
-                                )
-                            )
-                        ),
-                    ),
+                    (size,),
                     torch.float32 if per_tensor else torch.uint8,
                 )
-                for role, (codec, per_tensor) in enumerate(
-                    zip(self.codecs, v4_per_tensor)
-                )
+                for size, per_tensor in zip(scale_storage_sizes, v4_per_tensor)
             )
             for _ in range(2)
         )
@@ -224,7 +271,7 @@ class FusedA2AIntraNodeOp:
             )
             for scales in self.scale_storage_sets
         )
-        device = self.outputs_sets[0][0].device
+        device = self.device
         self.bf16_outputs_sets = ()
         self._dequant_launch = None
         self._dequant_compiled = None
@@ -339,6 +386,8 @@ class FusedA2AIntraNodeOp:
         if not input.is_cuda or not input.is_contiguous():
             raise ValueError("input must be a contiguous CUDA tensor")
         torch_stream = torch.cuda.current_stream() if stream is None else stream
+        if input.device != self.device or torch_stream.device != self.device:
+            raise ValueError("input and stream must use the owning device")
         if role and self._role_stream != torch_stream.cuda_stream:
             raise ValueError("all roles must use the same stream")
         self._role_stream = torch_stream.cuda_stream
