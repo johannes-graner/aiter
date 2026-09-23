@@ -24,7 +24,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.multiprocessing as mp
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.fused_a2a_intranode_op import FusedA2AIntraNodeOp
+from aiter.ops.flydsl.fused_a2a_intranode import FusedA2AIntraNodeOp
 
 _WORLD_SIZE = int(os.environ.get("FUSED_A2A_WORLD_SIZE", "4"))
 _CODEC_ROWS = (
@@ -59,7 +59,7 @@ def _check_hadamard_precision():
         buffer_store,
         create_buffer_resource_from_addr,
     )
-    from aiter.ops.flydsl.kernels.fused_a2a_intranode_kernel import _hadamard_head
+    from aiter.ops.flydsl.kernels.fused_a2a_intranode_gfx950 import _hadamard_head
 
     @flyc.kernel
     def rotate(src: fx.Int64, dst: fx.Int64):
