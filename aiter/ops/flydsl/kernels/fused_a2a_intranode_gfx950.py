@@ -335,7 +335,6 @@ def make_fused_a2a_kernel(
     q_multiplier=1.0,
     v4_amax=False,
 ):
-    formats = (v4_output,) * 3
     heads_local = heads // npes
     seq_full = seq_len * npes
     k_tiles = (seq_full + 127) // 128
@@ -363,11 +362,6 @@ def make_fused_a2a_kernel(
     total_chunks = heads * seq_len * chunks_per_row
     vec = 8
     hd = heads * head_dim
-    uses_per_tensor_qk = formats[0] in ("q", "k") and codec in ("int8", "e4m3")
-    if uses_per_tensor_qk and (8 * heads_local) % (64 * vec // head_dim):
-        raise ValueError(
-            f"unsupported per-tensor INT8/E4M3 Q/K head batching for H={heads}, D={head_dim}"
-        )
     shared_storage = fx.struct(
         type(
             "_SharedStorage",
@@ -377,7 +371,7 @@ def make_fused_a2a_kernel(
                     "p2p_bases_q": fx.Array[fx.Int64, npes, 16],
                     **(
                         {"v_amax": fx.Array[fx.Float32, 512, 16]}
-                        if formats[0] == "v"
+                        if v4_output == "v" and codec == "mxfp4"
                         else {}
                     ),
                 }
@@ -939,11 +933,11 @@ def make_fused_a2a_kernel(
                         # All waves finish reading the reduction before its next use.
                         fx.barrier()
 
-        if const_expr(formats[0] in ("q", "k") and codec in ("int8", "e4m3")):
+        if const_expr(v4_output in ("q", "k") and codec in ("int8", "e4m3")):
             transport_v4_per_tensor_qk()
-        elif const_expr(formats[0] == "v" and codec == "e4m3"):
+        elif const_expr(v4_output == "v" and codec == "e4m3"):
             transport_v4_fp8_v()
-        elif const_expr(formats[0] == "v"):
+        elif const_expr(v4_output == "v"):
             transport_v4_v()
         else:
             transport(
@@ -952,7 +946,7 @@ def make_fused_a2a_kernel(
                 addr_p2p_scale,
                 codec,
                 hadamard,
-                formats[0],
+                v4_output,
             )
         fx.rocdl.s_waitcnt(vmcnt=0)
 
