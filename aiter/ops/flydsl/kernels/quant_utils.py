@@ -254,29 +254,21 @@ def emit_f32_to_e2m1(qx_f32):
 
 def _emit_f32_to_fp6(qx_f32, *, mbits, bias, max_bits):
     shift = 23 - mbits
-    c1 = arith.constant(1, type=T.i32)
-    cshift = arith.constant(shift, type=T.i32)
-    c31 = arith.constant(31, type=T.i32)
-    cmin = arith.constant((128 - bias) << 23, type=T.i32)
-    cmax = arith.constant(max_bits, type=T.i32)
+    cmin = fx.Uint32((128 - bias) << 23)
+    cmax = fx.Uint32(max_bits)
     # Adding this power of two rounds subnormals directly onto their RNE grid.
-    cden = arith.constant((151 - bias - mbits) << 23, type=T.i32)
-    cnorm = arith.constant(
-        (((bias - 127) << 23) + (1 << (shift - 1)) - 1) & 0xFFFFFFFF,
-        type=T.i32,
-    )
-    bits = qx_f32.bitcast(T.i32)
-    sign = (bits & arith.constant(0x80000000, type=T.i32)) >> arith.constant(
-        26, type=T.i32
-    )
-    magnitude = bits & arith.constant(0x7FFFFFFF, type=T.i32)
-    denormal = arith.cmpi(CmpIPredicate.ult, magnitude, cmin)
-    normal = arith.cmpi(CmpIPredicate.ult, magnitude, cmax)
-    denorm_f32 = magnitude.bitcast(T.f32) + cden.bitcast(T.f32)
-    denorm_code = denorm_f32.bitcast(T.i32) - cden
-    odd = (magnitude >> cshift) & c1
-    normal_code = (magnitude + cnorm + odd) >> cshift
-    code = normal.select(normal_code, c31)
+    cden = fx.Uint32((151 - bias - mbits) << 23)
+    cnorm = fx.Uint32((((bias - 127) << 23) + (1 << (shift - 1)) - 1) & 0xFFFFFFFF)
+    bits = fx.Float32(qx_f32).bitcast(fx.Uint32)
+    sign = (bits & fx.Uint32(0x80000000)) >> 26
+    magnitude = bits & fx.Uint32(0x7FFFFFFF)
+    denormal = magnitude < cmin
+    normal = magnitude < cmax
+    denorm_f32 = magnitude.bitcast(fx.Float32) + cden.bitcast(fx.Float32)
+    denorm_code = denorm_f32.bitcast(fx.Uint32) - cden
+    odd = (magnitude >> shift) & fx.Uint32(1)
+    normal_code = (magnitude + cnorm + odd) >> shift
+    code = normal.select(normal_code, fx.Uint32(31))
     return sign | denormal.select(denorm_code, code)
 
 
