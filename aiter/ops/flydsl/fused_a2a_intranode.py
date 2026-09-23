@@ -24,7 +24,6 @@ from .kernels.tensor_shim import _run_compiled
 
 _DEFAULT_BLOCK_NUM = 128
 _DEFAULT_WARP_NUM_PER_BLOCK = 8
-_MAX_INTRANODE_NPES = 8
 _MAX_RAW_BUFFER_BYTES = 0xFFFFFFFF
 
 
@@ -237,7 +236,7 @@ class FusedA2AIntraNodeOp:
             )
             for role, codec in enumerate(self.codecs)
         )
-        scale_storage_sizes = tuple(
+        scale_sizes = tuple(
             (
                 1 + world_size * block_num * 4
                 if per_tensor
@@ -253,6 +252,54 @@ class FusedA2AIntraNodeOp:
             )
             for role, (codec, per_tensor) in enumerate(zip(self.codecs, v4_per_tensor))
         )
+        scale_storage_sizes = scale_sizes
+        if self.return_packed:
+            from aiter.ops.mha_v4_quant import (
+                MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
+                MHA_V4_KV_TILE_ROWS,
+                MHA_V4_MXFP4_K_SCALE_SLACK_BYTES,
+                MHA_V4_MXFP4_V_SCALE_SLACK_BYTES,
+                MHA_V4_QUERY_TILE_ROWS,
+            )
+
+            # Mirror mha_v4_quant's consumer-owned backing extent for speculative gathers.
+            scale_storage_sizes = tuple(
+                (
+                    size
+                    + (
+                        (
+                            (seq_full + MHA_V4_QUERY_TILE_ROWS - 1)
+                            // MHA_V4_QUERY_TILE_ROWS
+                        )
+                        * MHA_V4_QUERY_TILE_ROWS
+                        - seq_full
+                    )
+                    * heads_local
+                    * 4
+                    if role == 0 and codec.startswith("mxfp")
+                    else (
+                        (
+                            (
+                                (seq_full + MHA_V4_KV_TILE_ROWS - 1)
+                                // MHA_V4_KV_TILE_ROWS
+                            )
+                            * MHA_V4_KV_TILE_ROWS
+                            + MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
+                            - seq_full
+                        )
+                        * heads_local
+                        * 4
+                        + MHA_V4_MXFP4_K_SCALE_SLACK_BYTES
+                        if role == 1 and codec == "mxfp4"
+                        else (
+                            MHA_V4_MXFP4_V_SCALE_SLACK_BYTES
+                            if role == 2 and codec == "mxfp4"
+                            else 0
+                        )
+                    )
+                )
+                for role, (codec, size) in enumerate(zip(self.codecs, scale_sizes))
+            )
         for role, size in enumerate(payload_sizes):
             _require_raw_buffer_extent(
                 f"{'qkv'[role]} output",
@@ -297,15 +344,14 @@ class FusedA2AIntraNodeOp:
         )
         self.scales_sets = tuple(
             tuple(
-                scale[:1] if per_tensor else scale
-                for scale, per_tensor in zip(scales, v4_per_tensor)
+                scale[:1] if per_tensor else scale[:size]
+                for scale, per_tensor, size in zip(scales, v4_per_tensor, scale_sizes)
             )
             for scales in self.scale_storage_sets
         )
         device = self.device
         self.bf16_outputs_sets = ()
         self._dequant_launch = None
-        self._dequant_compiled = None
         if self.quant and not self.return_packed:
             # Local consumers retain the same two-parity lifetime as received payloads.
             self.bf16_outputs_sets = tuple(
@@ -330,6 +376,9 @@ class FusedA2AIntraNodeOp:
             for role, (scale, codec) in enumerate(zip(scales, self.codecs)):
                 if self.return_packed and role == 1 and codec == "mxfp6":
                     scale.zero_()
+        for storage, scales in zip(self.scale_storage_sets, self.scales_sets):
+            for backing, scale in zip(storage, scales):
+                backing[scale.numel() :].zero_()
         for outputs in self.outputs_sets:
             for output in outputs:
                 output.zero_()

@@ -234,7 +234,7 @@ def _check_native(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8_
     return checks
 
 
-def _valid_mxfp4_k_mask(raw, scales, mxfp4_k_view):
+def _valid_mxfp4_k_mask(raw, scales):
     batch, sequence, heads, _ = scales.shape
     tiles = (sequence + 127) // 128
     mask = torch.zeros_like(raw, dtype=torch.bool)
@@ -249,6 +249,20 @@ def _valid_mxfp4_k_mask(raw, scales, mxfp4_k_view):
                     start = base + chunk * 2048 + in_tile * 16
                     mask[start : start + 16] = True
     return mask
+
+
+def _assert_scale_backing(scale, required, label):
+    backed = scale.untyped_storage().nbytes() - scale.storage_offset()
+    if backed < required:
+        raise AssertionError(f"{label}: backed={backed}, required={required}")
+    backing = torch.empty(0, dtype=scale.dtype, device=scale.device).set_(
+        scale.untyped_storage(), scale.storage_offset(), (backed,), (1,)
+    )
+    _assert_equal(
+        backing[scale.numel() :],
+        torch.zeros_like(backing[scale.numel() :]),
+        f"{label} scale slack",
+    )
 
 
 def _check_v4_fp6_k_bytes(actual, expected, scales, label):
@@ -298,7 +312,6 @@ def _packed_reference(codec, role, value, softmax_scale, packers):
 
 def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases):
     from aiter.ops.mha_v4 import (
-        mxfp4_k_view,
         mxfp6_k_view,
         quantize_fp8,
         quantize_fp8_rotated,
@@ -342,11 +355,33 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
         )
         payloads, scales = _submit_roles(op, inputs)
         torch.cuda.synchronize()
+        from aiter.ops.mha_v4_quant import (
+            MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
+            MHA_V4_KV_TILE_ROWS,
+            MHA_V4_MXFP4_K_SCALE_SLACK_BYTES,
+            MHA_V4_MXFP4_V_SCALE_SLACK_BYTES,
+            MHA_V4_QUERY_TILE_ROWS,
+        )
 
         for role in (0, 1):
             expected_payload, expected_scales = references[role]
             label = f"{name} {'QK'[role]}"
             codec = codecs[role]
+            if role == 0 and codec.startswith("mxfp"):
+                required = (
+                    expected_scales.numel()
+                    + (
+                        (
+                            (sequence * world_size + MHA_V4_QUERY_TILE_ROWS - 1)
+                            // MHA_V4_QUERY_TILE_ROWS
+                        )
+                        * MHA_V4_QUERY_TILE_ROWS
+                        - sequence * world_size
+                    )
+                    * (8 // world_size)
+                    * 4
+                )
+                _assert_scale_backing(scales[role], required, label)
             if role == 1 and codec == "mxfp6":
                 _, logical_scales = mxfp6_k_view(
                     expected_payload,
@@ -369,9 +404,24 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
                     f"{label} scale slack",
                 )
             elif role == 1 and codec == "mxfp4":
+                required = expected_scales.numel() + (
+                    (
+                        (
+                            (sequence * world_size + MHA_V4_KV_TILE_ROWS - 1)
+                            // MHA_V4_KV_TILE_ROWS
+                        )
+                        * MHA_V4_KV_TILE_ROWS
+                        + MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
+                        - sequence * world_size
+                    )
+                    * (8 // world_size)
+                    * 4
+                    + MHA_V4_MXFP4_K_SCALE_SLACK_BYTES
+                )
+                _assert_scale_backing(scales[role], required, label)
                 actual_scales = scales[role].view_as(expected_scales)
                 _assert_equal(actual_scales, expected_scales, f"{label} scales")
-                valid = _valid_mxfp4_k_mask(payloads[role], actual_scales, mxfp4_k_view)
+                valid = _valid_mxfp4_k_mask(payloads[role], actual_scales)
                 _assert_equal(
                     payloads[role][valid], expected_payload[valid], f"{label} payload"
                 )
@@ -402,6 +452,11 @@ def _check_packed(rank, world_size, device, FusedA2AIntraNodeOp, sequence, cases
             )
             _assert_equal(scales[2], expected_scales.flatten(), f"{name} V scales")
         else:
+            _assert_scale_backing(
+                scales[2],
+                expected_scales.numel() + MHA_V4_MXFP4_V_SCALE_SLACK_BYTES,
+                f"{name} V",
+            )
             actual_scales = scales[2].view_as(expected_scales)
             heads = 8 // world_size
             padded = ((sequence * world_size + 127) // 128) * 128
@@ -521,9 +576,10 @@ def _check_wan_2_2(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype, fp8
     actual = _submit_roles(bf16, inputs)
     torch.cuda.synchronize()
     for role, (got, value) in enumerate(zip(actual, inputs, strict=True)):
+        expected = _all_to_all(value, rank, world_size)
         _assert_equal(
-            got.view_as(_all_to_all(value, rank, world_size)),
-            _all_to_all(value, rank, world_size),
+            got.view_as(expected),
+            expected,
             f"wan_2_2 bf16 {'QKV'[role]}",
         )
         checks += 1
@@ -612,6 +668,9 @@ def _run_rank(
 
 def _run_world(world_size, run_full, run_tail, fp8_dtype, fp8_max, packed_cases):
     visible = torch.cuda.device_count()
+    if not run_full and not run_tail:
+        print(f"SKIP: world={world_size} has no selected suite", flush=True)
+        return 0
     if visible < world_size:
         print(f"SKIP: requires {world_size} visible GPUs, found {visible}", flush=True)
         return 0

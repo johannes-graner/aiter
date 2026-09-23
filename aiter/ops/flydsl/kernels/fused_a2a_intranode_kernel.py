@@ -509,20 +509,19 @@ def make_fused_a2a_kernel(
                             )
                         )
                         reciprocal = ((fx.Int32(254) - scale) << 23).bitcast(fx.Float32)
-                        packed = []
-                        for pair in range_constexpr(elements_per_chunk // 2):
-                            packed.append(
-                                _pack_transport_pair(
-                                    decoded[2 * pair] * reciprocal,
-                                    decoded[2 * pair + 1] * reciprocal,
-                                    codec,
+                        if mode and codec == "mxfp6":
+                            values.append(_pack_v4_fp6(decoded, reciprocal))
+                        else:
+                            packed = []
+                            for pair in range_constexpr(elements_per_chunk // 2):
+                                packed.append(
+                                    _pack_transport_pair(
+                                        decoded[2 * pair] * reciprocal,
+                                        decoded[2 * pair + 1] * reciprocal,
+                                        codec,
+                                    )
                                 )
-                            )
-                        values.append(
-                            _pack_v4_fp6(decoded, reciprocal)
-                            if mode and codec == "mxfp6"
-                            else _pack_transport_words(packed, codec)
-                        )
+                            values.append(_pack_transport_words(packed, codec))
                         scales.append(scale.to(fx.Int8))
                     else:
                         values.append(raw)
