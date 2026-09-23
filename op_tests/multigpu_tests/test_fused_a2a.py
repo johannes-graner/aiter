@@ -455,7 +455,7 @@ def _check_hadamard(rank, world_size, device, FusedA2AIntraNodeOp, fp8_dtype):
         for value in inputs[:2]
     ]
     for role, expected in enumerate(rotated):
-        payload, scales = _mx_fp4_reference(expected.permute(0, 2, 1, 3).contiguous())
+        payload, scales = _mx_fp4_reference(expected)
         expected_values = _dequantize(payload, scales, "mxfp4", fp8_dtype).to(
             torch.bfloat16
         )
