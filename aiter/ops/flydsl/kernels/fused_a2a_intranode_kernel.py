@@ -395,7 +395,6 @@ def make_fused_a2a_kernel(
         addr_xdb_flag: fx.Int64,
         addr_grid_barrier: fx.Int64,
     ):
-        # The per-role launch retains the complete receive-acquire handshake.
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         lane = tid & 63
@@ -639,9 +638,8 @@ def make_fused_a2a_kernel(
                 seq0 = fx.Int32(seq0)
                 seqs = []
                 tiles = []
-                # Load only destination-owned heads for eight rows per batch, about ten loads
-                # per wait. sched_barrier(0) keeps the compiler from sinking loads into compute,
-                # which otherwise serializes load latency at under one wave per SIMD.
+                # Preload the batch before compute to overlap load latency.
+                # sched_barrier(0) keeps the compiler from sinking loads into compute.
                 for load in range_constexpr(loads):
                     seq = seq0 + pair_rows[load] * peer_warps
                     valid = seq < seq_len

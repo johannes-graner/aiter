@@ -48,26 +48,17 @@ class FusedA2AIntraNodeOp:
 
     Submit Q/K/V as three ordered per-role launches.
     Set quant to one codec for uniform Q/K/V quantization or a (Q/K, V) codec pair.
-    hadamard=True applies normalized Walsh-Hadamard to already-preprocessed Q/K
-    before quantization. V is unchanged; the default is enabled for V4 output
-    and disabled otherwise. Ignored without quantization. Consumers use
-    rotated Q/K without an inverse.
-    Raw mxfp4 payloads contain two E2M1 values per byte, low nibble first.
-    Raw mxfp6 payloads contain contiguous E2M3 six-bit codes, least-significant
-    bits first (four values per three bytes), with no padding.
+    Native codecs use one E8M0 scale per 32 adjacent values. Raw MXFP4 payloads
+    contain two E2M1 values per byte, low nibble first. Raw MXFP6 payloads contain
+    contiguous E2M3 six-bit codes, least-significant bits first.
     Quantized calls return locally dequantized bf16 Q/K/V by default.
-    Set return_packed=True for raw codec bytes in
+    Set return_packed=True for MHA V4 bytes in
     (outputs, (q_scales, k_scales, v_scales)); otherwise results are dequantized to bf16.
-    Scales follow the receive layout with one E8M0 byte per 32 adjacent values.
-    Packed returns select MHA V4 bytes for all Q/K/V roles.
-    V4 V requires S divisible by 32. MXFP4 V uses token-axis
-    scales in gather order and permuted 128-token tiles with 64B slack.
-    E4M3 V uses BSHD bytes and one float32 descale per destination tensor;
-    one extra launch exchanges send-side partial maxima before quantization.
-    INT8/FP8/MXFP8 Q/K are BSHD; low-bit K uses padded tiles. MX scales are BSH4.
-    INT8/FP8 Q/K use per-role launches and per-tensor F32 descales, with no Q
-    multiplier. FP8 Q/K rotate; INT8 do not. MX Q/K rotate and Q folds
-    softmax_scale * log2(e).
+    Packed outputs use role-specific scale layouts: MXFP4 V uses token-axis scales
+    in gather order, and E4M3 V uses one float32 descale per destination tensor.
+    hadamard=True applies normalized Walsh-Hadamard to Q/K before quantization;
+    V is unchanged. The default is enabled for packed output and disabled otherwise.
+    Packed INT8 does not apply Hadamard rotation. MX Q folds softmax_scale * log2(e).
     All ranks must use the same mode and serialize calls on one stream.
     Consumers must finish on that stream before the next call reusing their
     parity (two calls later); cross-stream consumers require an explicit join.
@@ -110,9 +101,7 @@ class FusedA2AIntraNodeOp:
             raise ValueError(
                 f"packed V supports only e4m3 and mxfp4, got {self.codecs[2]!r}"
             )
-        # Single Hadamard gate for Q/K (V is never transformed). Default is on for packed
-        # output and off otherwise. The amax and quantize passes read this same value, so the
-        # untransformed-amax/transformed-quant landmine is unrepresentable.
+        # Amax and payload quantization must apply identical Q/K preprocessing.
         if hadamard is None:
             hadamard = self.return_packed
         self.hadamard = self.quant and hadamard
@@ -380,7 +369,6 @@ class FusedA2AIntraNodeOp:
             self.grid_barrier.data_ptr(),
             stream,
         )
-        # Each per-role launch retains its complete receive-acquire handshake.
         self._submit_role_launch(role, args)
         self._next_role = (role + 1) % 3
         if role == 2:
