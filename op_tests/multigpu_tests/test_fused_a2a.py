@@ -276,6 +276,124 @@ def _assert_scale_backing(scale, required, label):
     )
 
 
+def _check_scale_storage_extents():
+    """Validate the host-side scale backing arithmetic without constructing shmem tensors."""
+    from aiter.ops.mha_v4_quant import (
+        MHA_V4_KV_SCALE_LOOKAHEAD_ROWS,
+        MHA_V4_KV_TILE_ROWS,
+        MHA_V4_MXFP4_K_SCALE_SLACK_BYTES,
+        MHA_V4_MXFP4_V_SCALE_SLACK_BYTES,
+        MHA_V4_QUERY_TILE_ROWS,
+    )
+    from aiter.ops.triton.quant.mxfp6_fmha_pack import fp6_k_raw_buffer_sizes
+
+    rows = []
+    for world_size in (2, 4, 8):
+        heads_local = 8 // world_size
+        seq_full = 32 * world_size
+        numel = 32 * 8 * 128
+        cases = [
+            (
+                False,
+                name,
+                (
+                    (pair, pair, pair)
+                    if isinstance(pair, str)
+                    else (pair[0], pair[0], pair[1])
+                ),
+            )
+            for name, pair in _NATIVE_CASES
+        ] + [
+            (True, case.name, (case.qk_codec, case.qk_codec, case.v_codec))
+            for case in _PACKED_CASES
+        ]
+        for return_packed, name, codecs in cases:
+            per_tensor = tuple(
+                (return_packed and role == 2 and codec == "e4m3")
+                or (return_packed and role in (0, 1) and codec in ("int8", "e4m3"))
+                for role, codec in enumerate(codecs)
+            )
+            fp6_k_scale_size = seq_full * heads_local * 4 + 64
+            if return_packed and "mxfp6" in codecs:
+                _, fp6_k_scale_size = fp6_k_raw_buffer_sizes(1, seq_full, heads_local)
+            scale_sizes = tuple(
+                (
+                    1 + world_size * 128 * 4
+                    if is_per_tensor
+                    else (
+                        heads_local * ((seq_full + 127) // 128) * 512
+                        if return_packed and role == 2
+                        else (
+                            fp6_k_scale_size
+                            if return_packed and role == 1 and codec == "mxfp6"
+                            else numel // 32
+                        )
+                    )
+                )
+                for role, (codec, is_per_tensor) in enumerate(zip(codecs, per_tensor))
+            )
+            padding_sizes = tuple(
+                (
+                    (
+                        (
+                            (seq_full + MHA_V4_QUERY_TILE_ROWS - 1)
+                            // MHA_V4_QUERY_TILE_ROWS
+                        )
+                        * MHA_V4_QUERY_TILE_ROWS
+                        - seq_full
+                    )
+                    * heads_local
+                    * 4
+                    if return_packed and role == 0 and codec.startswith("mxfp")
+                    else (
+                        (
+                            (
+                                (seq_full + MHA_V4_KV_TILE_ROWS - 1)
+                                // MHA_V4_KV_TILE_ROWS
+                            )
+                            * MHA_V4_KV_TILE_ROWS
+                            + MHA_V4_KV_SCALE_LOOKAHEAD_ROWS
+                            - seq_full
+                        )
+                        * heads_local
+                        * 4
+                        + MHA_V4_MXFP4_K_SCALE_SLACK_BYTES
+                        if return_packed and role == 1 and codec == "mxfp4"
+                        else (
+                            MHA_V4_MXFP4_V_SCALE_SLACK_BYTES
+                            if return_packed and role == 2 and codec == "mxfp4"
+                            else 0
+                        )
+                    )
+                )
+                for role, codec in enumerate(codecs)
+            )
+            for role, (codec, size, padding) in enumerate(
+                zip(codecs, scale_sizes, padding_sizes)
+            ):
+                backing = size + padding
+                if backing <= 0 or backing < size:
+                    raise AssertionError(
+                        f"world={world_size} {name} {'QKV'[role]} {codec}: "
+                        f"logical={size}, backing={backing}"
+                    )
+                rows.append((world_size, name, "QKV"[role], codec, size, backing))
+
+    expected = {
+        (8, "mxfp4-mxfp4", "K"): (1024, 2052),
+        (8, "mxfp4-mxfp4", "V"): (1024, 2048),
+        (2, "mxfp4-mxfp4", "Q"): (1024, 4096),
+    }
+    actual = {
+        (world, name, role): (size, backing)
+        for world, name, role, _, size, backing in rows
+    }
+    for key, required in expected.items():
+        if actual[key] != required:
+            raise AssertionError(f"{key}: got={actual[key]}, required={required}")
+    return rows
+
+
 def _check_v4_fp6_k_bytes(actual, expected, scales, label):
     _, sequence, heads, _ = scales.shape
     tiles = (sequence + 127) // 128
@@ -738,6 +856,7 @@ def main():
         help="world sizes to run (default: 8 2)",
     )
     args = parser.parse_args()
+    _check_scale_storage_extents()
     if not torch.cuda.is_available():
         print("SKIP: requires ROCm GPUs", flush=True)
         return 0

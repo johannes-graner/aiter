@@ -275,10 +275,9 @@ class FusedA2AIntraNodeOp:
             )
 
             # Mirror mha_v4_quant's consumer-owned backing extent for speculative gathers.
-            scale_storage_sizes = tuple(
+            padding_sizes = tuple(
                 (
-                    size
-                    + (
+                    (
                         (
                             (seq_full + MHA_V4_QUERY_TILE_ROWS - 1)
                             // MHA_V4_QUERY_TILE_ROWS
@@ -310,7 +309,10 @@ class FusedA2AIntraNodeOp:
                         )
                     )
                 )
-                for role, (codec, size) in enumerate(zip(self.codecs, scale_sizes))
+                for role, codec in enumerate(self.codecs)
+            )
+            scale_storage_sizes = tuple(
+                size + padding for size, padding in zip(scale_sizes, padding_sizes)
             )
         for role, size in enumerate(payload_sizes):
             _require_raw_buffer_extent(
