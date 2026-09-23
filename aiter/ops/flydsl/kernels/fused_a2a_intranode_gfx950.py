@@ -76,6 +76,13 @@ def make_fused_a2a_reuse_jit(*, rank, npes):
     return launch
 
 
+def _uniform_pointer(base):
+    base = fx.Uint64(base)
+    lo = readfirstlane(T.i32, fx.Uint32(base))
+    hi = readfirstlane(T.i32, fx.Uint32(base >> 32))
+    return (fx.Uint64(hi) << 32) | fx.Uint64(lo)
+
+
 def _int8_e8m0_scale(amax):
     # Match the symmetric INT8 codec's floor and exponent cap, not MXFP8's.
     need = (amax / fx.Float32(127.0)).maximumf(fx.Float32(1.0e-30))
@@ -422,11 +429,7 @@ def make_fused_a2a_kernel(
             dest_pe = global_warp_id % npes
             peer_warp_id = global_warp_id // npes
             peer_base = fx.Uint64(fx.memref_load(p2p_bases, dest_pe))
-            peer_base_lo = readfirstlane(T.i32, fx.Uint32(peer_base))
-            peer_base_hi = readfirstlane(T.i32, fx.Uint32(peer_base >> 32))
-            uniform_peer_base = (fx.Uint64(peer_base_hi) << 32) | fx.Uint64(
-                peer_base_lo
-            )
+            uniform_peer_base = _uniform_pointer(peer_base)
             rsrc_dst = create_buffer_resource_from_addr(
                 uniform_peer_base,
                 num_records_bytes=(
@@ -440,9 +443,7 @@ def make_fused_a2a_kernel(
                 scale_base = fx.Uint64(
                     buffer_load(rsrc_p2p_scale, dest_pe, vec_width=1, dtype=T.i64)
                 )
-                scale_lo = readfirstlane(T.i32, fx.Uint32(scale_base))
-                scale_hi = readfirstlane(T.i32, fx.Uint32(scale_base >> 32))
-                uniform_scale_base = (fx.Uint64(scale_hi) << 32) | fx.Uint64(scale_lo)
+                uniform_scale_base = _uniform_pointer(scale_base)
                 rsrc_scale = create_buffer_resource_from_addr(
                     uniform_scale_base,
                     num_records_bytes=total_chunks * elements_per_chunk // 32,
@@ -576,6 +577,36 @@ def make_fused_a2a_kernel(
                                 )
 
         @flyc.jit
+        def reduce_partial_amax(local_scales, dest_pe):
+            maximum = fx.Float32(0.0)
+            for part, state in range(
+                lane, fx.Int32(global_warp_num), fx.Int32(64), init=[maximum]
+            ):
+                value = buffer_load(
+                    local_scales,
+                    1 + dest_pe * global_warp_num + fx.Int32(part),
+                    vec_width=1,
+                    dtype=T.f32,
+                )
+                result = yield [state[0].maximumf(value)]
+            maximum = fx.Float32(result)
+            for shift in (32, 16, 8, 4, 2, 1):
+                maximum = maximum.maximumf(maximum.shuffle_xor(shift, 64))
+            return maximum
+
+        @flyc.jit
+        def broadcast_partial_amax(
+            maximum, scale_table, dest_pe, peer_warp, peer_warps
+        ):
+            for shift in (32, 16, 8, 4, 2, 1):
+                maximum = maximum.maximumf(maximum.shuffle_xor(shift, 64))
+            if lane == 0:
+                slot = 1 + dest_pe * global_warp_num + rank * peer_warps + peer_warp
+                for peer in range_constexpr(npes):
+                    base = buffer_load(scale_table, peer, vec_width=1, dtype=T.i64)
+                    buffer_store(maximum, create_buffer_resource_from_addr(base), slot)
+
+        @flyc.jit
         def transport_v4_per_tensor_qk():
             dest_pe = global_warp_id % npes
             peer_warp = global_warp_id // npes
@@ -585,31 +616,14 @@ def make_fused_a2a_kernel(
             local_scales = create_buffer_resource_from_addr(local_scale_base)
             scale = fx.Float32(1.0)
             if const_expr(not v4_amax):
-                maximum = fx.Float32(0.0)
-                for part, state in range(
-                    lane, fx.Int32(global_warp_num), fx.Int32(64), init=[maximum]
-                ):
-                    value = buffer_load(
-                        local_scales,
-                        1 + dest_pe * global_warp_num + fx.Int32(part),
-                        vec_width=1,
-                        dtype=T.f32,
-                    )
-                    result = yield [state[0].maximumf(value)]
-                maximum = fx.Float32(result)
-                for shift in (32, 16, 8, 4, 2, 1):
-                    maximum = maximum.maximumf(maximum.shuffle_xor(shift, 64))
+                maximum = reduce_partial_amax(local_scales, dest_pe)
                 scale = maximum / fx.Float32(127.0 if codec == "int8" else 448.0)
                 scale = (scale > 0.0).select(scale, fx.Float32(1.0))
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
                     buffer_store(scale, local_scales, 0)
 
             base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
-            lo = readfirstlane(T.i32, fx.Uint32(base))
-            hi = readfirstlane(T.i32, fx.Uint32(base >> 32))
-            output = create_buffer_resource_from_addr(
-                (fx.Uint64(hi) << 32) | fx.Uint64(lo)
-            )
+            output = create_buffer_resource_from_addr(_uniform_pointer(base))
             maximum = fx.Float32(0.0)
             # Each 16-lane group owns one (row, destination head) pair, so every lane loads
             # an owned head and the Hadamard lane groups stay head-aligned.
@@ -694,16 +708,9 @@ def make_fused_a2a_kernel(
                             )
                 result = yield [current]
             if const_expr(v4_amax):
-                maximum = fx.Float32(result)
-                for shift in (32, 16, 8, 4, 2, 1):
-                    maximum = maximum.maximumf(maximum.shuffle_xor(shift, 64))
-                if lane == 0:
-                    slot = 1 + dest_pe * global_warp_num + rank * peer_warps + peer_warp
-                    for peer in range_constexpr(npes):
-                        base = buffer_load(scale_table, peer, vec_width=1, dtype=T.i64)
-                        buffer_store(
-                            maximum, create_buffer_resource_from_addr(base), slot
-                        )
+                broadcast_partial_amax(
+                    fx.Float32(result), scale_table, dest_pe, peer_warp, peer_warps
+                )
 
         @flyc.jit
         def transport_v4_fp8_v():
@@ -735,43 +742,18 @@ def make_fused_a2a_kernel(
                     for i in range_constexpr(8):
                         current = current.maximumf(fmath.absf(values[i]))
                     result = yield [current]
-                maximum = fx.Float32(result)
-                for shift in (32, 16, 8, 4, 2, 1):
-                    maximum = maximum.maximumf(maximum.shuffle_xor(shift, 64))
-                if lane == 0:
-                    slot = 1 + dest_pe * global_warp_num + rank * peer_warps + peer_warp
-                    for peer in range_constexpr(npes):
-                        base = buffer_load(scale_table, peer, vec_width=1, dtype=T.i64)
-                        buffer_store(
-                            maximum, create_buffer_resource_from_addr(base), slot
-                        )
+                broadcast_partial_amax(
+                    fx.Float32(result), scale_table, dest_pe, peer_warp, peer_warps
+                )
             else:
-                maximum = fx.Float32(0.0)
-                for part, state in range(
-                    lane, fx.Int32(global_warp_num), fx.Int32(64), init=[maximum]
-                ):
-                    part = fx.Int32(part)
-                    value = buffer_load(
-                        local_scales,
-                        1 + dest_pe * global_warp_num + part,
-                        vec_width=1,
-                        dtype=T.f32,
-                    )
-                    result = yield [state[0].maximumf(value)]
-                maximum = fx.Float32(result)
-                for shift in (32, 16, 8, 4, 2, 1):
-                    maximum = maximum.maximumf(maximum.shuffle_xor(shift, 64))
+                maximum = reduce_partial_amax(local_scales, dest_pe)
                 scale = maximum / fx.Float32(448.0)
                 scale = (scale > 0.0).select(scale, fx.Float32(1.0))
                 reciprocal = fx.Float32(1.0) / scale
                 if (dest_pe == rank) & (peer_warp == 0) & (lane == 0):
                     buffer_store(scale, local_scales, 0)
                 base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
-                lo = readfirstlane(T.i32, fx.Uint32(base))
-                hi = readfirstlane(T.i32, fx.Uint32(base >> 32))
-                output = create_buffer_resource_from_addr(
-                    (fx.Uint64(hi) << 32) | fx.Uint64(lo)
-                )
+                output = create_buffer_resource_from_addr(_uniform_pointer(base))
                 for chunk in range(
                     peer_warp * 64 + lane,
                     fx.Int32(peer_chunks),
@@ -812,19 +794,15 @@ def make_fused_a2a_kernel(
                 dest_pe = head // heads_local
                 local_head = head % heads_local
                 peer_base = fx.Uint64(fx.memref_load(p2p_bases_q, dest_pe))
-                peer_lo = readfirstlane(T.i32, fx.Uint32(peer_base))
-                peer_hi = readfirstlane(T.i32, fx.Uint32(peer_base >> 32))
                 rsrc_dst = create_buffer_resource_from_addr(
-                    (fx.Uint64(peer_hi) << 32) | fx.Uint64(peer_lo),
+                    _uniform_pointer(peer_base),
                     num_records_bytes=heads_local * k_tiles * 8192 + 64,
                 )
                 scale_base = fx.Uint64(
                     buffer_load(scale_table, dest_pe, vec_width=1, dtype=T.i64)
                 )
-                scale_lo = readfirstlane(T.i32, fx.Uint32(scale_base))
-                scale_hi = readfirstlane(T.i32, fx.Uint32(scale_base >> 32))
                 rsrc_scale = create_buffer_resource_from_addr(
-                    (fx.Uint64(scale_hi) << 32) | fx.Uint64(scale_lo),
+                    _uniform_pointer(scale_base),
                     num_records_bytes=heads_local * k_tiles * 512,
                 )
                 for quarter in range_constexpr(4):
