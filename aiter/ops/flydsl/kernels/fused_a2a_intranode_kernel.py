@@ -629,6 +629,9 @@ def make_fused_a2a_kernel(
             ):
                 seq = fx.Int32(seq)
                 tiles = []
+                # Issue every tile load before processing so they are in flight together.
+                # Under one wave per SIMD, nothing else hides latency; a single-pass loop halved
+                # VGPRs but was ~2x slower (mostly the amax launch) at world 8, heads 40, seq 9440.
                 for tile_idx in range_constexpr(n_tiles):
                     values = fx.Vector(
                         buffer_load(
