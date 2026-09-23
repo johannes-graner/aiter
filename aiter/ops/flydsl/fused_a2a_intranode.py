@@ -14,7 +14,7 @@ import torch
 from flydsl.expr.typing import Stream
 from mori.shmem import mori_shmem_create_tensor
 
-from .kernels.fused_a2a_intranode_gfx950 import (
+from .kernels.fused_a2a_intranode_kernel import (
     _transport_bytes,
     make_fused_a2a_dequant_jit,
     make_fused_a2a_jit,
