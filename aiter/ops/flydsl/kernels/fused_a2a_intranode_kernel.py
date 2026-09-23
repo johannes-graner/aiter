@@ -24,7 +24,7 @@ from .communication_ops_utils import (
 )
 from .quant_utils import emit_f32_to_e2m1, emit_f32_to_e2m3, emit_mx_e8m0_scale
 
-_JIT_SCHEMA_VERSION = "v28-v4-hadamard-control"
+_JIT_SCHEMA_VERSION = "v28-lean-v3"
 _TRANSPORT_CHUNK_BYTES = 16
 _PUSH_PIPELINE_DEPTH = 16
 
@@ -362,18 +362,12 @@ def make_fused_a2a_kernel(
     chunk_words = _TRANSPORT_CHUNK_BYTES // 4
     total_chunks = heads * seq_len * chunks_per_row
     vec = 8
-    block_threads = 64
     hd = heads * head_dim
-    tile = block_threads * vec
     uses_per_tensor_qk = formats[0] in ("q", "k") and codec in ("int8", "e4m3")
-    if uses_per_tensor_qk:
-        if hd % tile != 0 or tile % head_dim != 0:
-            raise ValueError(
-                f"unsupported packed per-tensor INT8/E4M3 Q/K tiling for H={heads}, D={head_dim}"
-            )
-        n_tiles = hd // tile
-    else:
-        n_tiles = 0
+    if uses_per_tensor_qk and (8 * heads_local) % (64 * vec // head_dim):
+        raise ValueError(
+            f"unsupported per-tensor INT8/E4M3 Q/K head batching for H={heads}, D={head_dim}"
+        )
     shared_storage = fx.struct(
         type(
             "_SharedStorage",
@@ -624,27 +618,52 @@ def make_fused_a2a_kernel(
                 (fx.Uint64(hi) << 32) | fx.Uint64(lo)
             )
             maximum = fx.Float32(0.0)
-            for seq, state in range(
-                peer_warp, fx.Int32(seq_len), fx.Int32(peer_warps), init=[maximum]
+            # Each 16-lane group owns one (row, destination head) pair, so every lane loads
+            # an owned head and the Hadamard lane groups stay head-aligned.
+            groups = 64 * vec // head_dim
+            rows = 8
+            loads = rows * heads_local // groups
+            group_lane = lane % (head_dim // vec)
+            pair_rows = []
+            pair_heads = []
+            for load in range_constexpr(loads):
+                pair = lane // (head_dim // vec) + load * groups
+                pair_rows.append(pair // heads_local)
+                pair_heads.append(pair % heads_local)
+            for seq0, state in range(
+                peer_warp,
+                fx.Int32(seq_len),
+                fx.Int32(peer_warps * rows),
+                init=[maximum],
             ):
-                seq = fx.Int32(seq)
+                seq0 = fx.Int32(seq0)
+                seqs = []
                 tiles = []
-                # Issue every tile load before processing so they are in flight together.
-                # Under one wave per SIMD, nothing else hides latency; a single-pass loop halved
-                # VGPRs but was ~2x slower (mostly the amax launch) at world 8, heads 40, seq 9440.
-                for tile_idx in range_constexpr(n_tiles):
-                    values = fx.Vector(
-                        buffer_load(
-                            rsrc_input_q,
-                            seq * hd + tile_idx * tile + lane * vec,
-                            vec_width=vec,
-                            dtype=T.bf16,
-                        )
-                    ).to(fx.Float32)
-                    tiles.append(values)
+                # Load only destination-owned heads for eight rows per batch, about ten loads
+                # per wait. sched_barrier(0) keeps the compiler from sinking loads into compute,
+                # which otherwise serializes load latency at under one wave per SIMD.
+                for load in range_constexpr(loads):
+                    seq = seq0 + pair_rows[load] * peer_warps
+                    valid = seq < seq_len
+                    seq = valid.select(seq, fx.Int32(seq_len - 1))
+                    seqs.append((seq, valid))
+                    tiles.append(
+                        fx.Vector(
+                            buffer_load(
+                                rsrc_input_q,
+                                seq * hd
+                                + (dest_pe * heads_local + pair_heads[load]) * head_dim
+                                + group_lane * vec,
+                                vec_width=vec,
+                                dtype=T.bf16,
+                            )
+                        ).to(fx.Float32)
+                    )
+                fx.rocdl.sched_barrier(0)
                 current = state[0]
-                for tile_idx in range_constexpr(n_tiles):
-                    values = tiles[tile_idx]
+                for load in range_constexpr(loads):
+                    seq, valid = seqs[load]
+                    values = tiles[load]
                     if const_expr(codec == "e4m3" and hadamard):
                         # quantize_fp8_rotated materializes BF16 after normalized WHT;
                         # neither per-tensor recipe folds the MX Q multiplier.
@@ -653,13 +672,10 @@ def make_fused_a2a_kernel(
                             .to(fx.BFloat16)
                             .to(fx.Float32)
                         )
-                    head = tile_idx * 4 + lane // 16
-                    owns_head = head // heads_local == dest_pe
                     if const_expr(v4_amax):
+                        # A clamped duplicate row cannot change the max.
                         for i in range_constexpr(vec):
-                            current = current.maximumf(
-                                owns_head.select(fmath.absf(values[i]), fx.Float32(0.0))
-                            )
+                            current = current.maximumf(fmath.absf(values[i]))
                     else:
                         pairs = [
                             (
@@ -675,11 +691,10 @@ def make_fused_a2a_kernel(
                             )
                             for i in range(4)
                         ]
-                        if owns_head:
+                        if valid:
                             destination = (
-                                (rank * seq_len + seq) * heads_local
-                                + head % heads_local
-                            ) * 16 + lane % 16
+                                (rank * seq_len + seq) * heads_local + pair_heads[load]
+                            ) * 16 + group_lane
                             buffer_store(
                                 _pack_transport_words(pairs, codec),
                                 output,
